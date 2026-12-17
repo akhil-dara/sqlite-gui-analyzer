@@ -39,7 +39,18 @@ class Breadcrumb(ttk.Frame):
                                                   placeholder="Choose a table",
                                                   cycle_on_arrows=True)
         self._multi = None
+        self._shared = None         # a tab's own line packed beside the breadcrumb
         self.refresh()
+
+    def share(self, widget, padx=(12, 0)):
+        """Pack a widget of the tab (its own line: what it does, its job, Export) on this
+        line, after the breadcrumb, taking the rest of the width: one line less above the
+        tab's rows on a short screen. widget's parent must be this breadcrumb's parent (Tk
+        packs a widget into a sibling container); it is raised above it to be seen."""
+        self._shared = (widget, padx)
+        widget.pack_forget()
+        widget.pack(in_=self, side="left", fill="x", expand=True, padx=padx)
+        widget.lift(self)
 
     def _members(self):
         return list(getattr(self.app, "case", []) or [])
@@ -82,6 +93,10 @@ class Breadcrumb(ttk.Frame):
             if self.table_combo is not None:
                 self.sep.pack(side="left", padx=S)
                 self.table_combo.pack(side="left")
+            if self._shared is not None:    # the tab's line stays after the breadcrumb
+                widget, padx = self._shared
+                widget.pack_forget()
+                widget.pack(in_=self, side="left", fill="x", expand=True, padx=padx)
         if multi:
             self._fill()
             self.var.set(text)

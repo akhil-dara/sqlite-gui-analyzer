@@ -424,6 +424,24 @@ class LiveIndex(object):
         values, problem = decode_record_lenient(hit[1], self.session.pager.encoding)
         return info.record_to_row(hit[0], values, damaged=bool(problem))[0]
 
+    def row_of(self, table, rowid):
+        """The live row with this rowid in a table, by its name (declared column order), or
+        None (no such row, a WITHOUT ROWID table, or a table not in the schema): what an
+        older version or a row inserted again is compared with."""
+        if rowid is None:
+            return None
+        info = self.session.schema.get(table)
+        if info is None or info.kind != "table" or info.without_rowid or info.root_page <= 0:
+            return None
+        try:
+            hit = self._reader.find_rowid(info.root_page, rowid)
+        except Exception:               # noqa: BLE001 - no live row found
+            return None
+        if hit is None:
+            return None
+        values, problem = decode_record_lenient(hit[1], self.session.pager.encoding)
+        return info.record_to_row(hit[0], values, damaged=bool(problem))[0]
+
     def _by_rowid(self, info, rowid, row):
         try:
             hit = self._reader.find_rowid(info.root_page, rowid)

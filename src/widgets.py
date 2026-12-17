@@ -93,8 +93,8 @@ class ToolTip:
         self._after_id = self.widget.after(self.delay, self._show)
 
     def _show(self):
-        if not self.widget.winfo_exists():
-            return
+        if not self.widget.winfo_exists() or not self.text:
+            return              # nothing to say now (a tip whose text is set later)
         x = self.widget.winfo_rootx() + 20
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
         self._tip = tw = tk.Toplevel(self.widget)

@@ -30,7 +30,12 @@ class TriggerUiTest(AppCase):
 
         def scenario():
             app = self.app
+            app._forensics.AUTO_DELAY_MS = 50
             app._open_db(path, wait=True)
+            # the recovery that runs by itself after opening fills the record list (and
+            # clears the panel) when it ends: done first, the panel is then driven by hand
+            fx = app._forensics
+            self.assertTrue(self.pump(lambda: fx._scanned and not fx._busy, 120))
             nav = app._navigator
             self.assertTrue(self.pump(lambda: any(n[0] == "trigger"
                                                   for n in nav._nodes.values())))

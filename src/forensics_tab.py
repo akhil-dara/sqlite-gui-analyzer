@@ -25,6 +25,7 @@ from engine import limits
 from engine.search import value_type
 from engine.fileformat.record import InvalidText
 from engine.forensics import CARVE_SOURCES, CONFIDENCES
+from engine.forensics.provenance import value_key
 from engine.tags import entry_from_record
 from grid import DataGrid, Runner, grid_search
 from hexview import HexView
@@ -65,6 +66,48 @@ def stop_text(reason):
     """Why a recovery stopped early, in words."""
     text = STOP_REASONS.get(reason, reason or "")
     return text % format(limits.get("carve_max_records"), ",") if "%s" in text else text
+
+
+def pages_text(stats, complete):
+    """'3,922' pages read, or '12 of 898,837 (0.001%)' when the recovery stopped early: how
+    much of the file it covered is never left to be guessed."""
+    read, total = stats.get("pages", "?"), stats.get("file_pages")
+    if complete or not isinstance(read, int) or not total:
+        return format(read, ",") if isinstance(read, int) else str(read)
+    share = 100.0 * read / total
+    return "%s of %s (%s%%)" % (format(read, ","), format(total, ","),
+                                ("%.0f" if share >= 10 else "%.1f" if share >= 0.1 else "%.3f")
+                                % share)
+
+
+def early_hint(stats):
+    """What to do when the time limit ended a recovery that had read little of the file (its
+    preparation - dropped tables, the live rows to compare with - counts in the limit)."""
+    read, total = stats.get("pages"), stats.get("file_pages")
+    if stats.get("stopped") != "time limit reached" or not isinstance(read, int) or not total \
+            or read >= total * 0.5:
+        return ""
+    return (" - most of the file was NOT read (on a big database the preparation takes much "
+            "of the limit): choose Time limit 'No limit' and recover again")
+
+
+def differs_text(rec):
+    """The 'Differs from live' cell of a record: for an older version the columns whose value
+    is not the live row's; for a row inserted again 'nothing (values live)'; else ''."""
+    flags = getattr(rec, "flags", ()) or ()
+    if "content_live" in flags and getattr(rec, "index", None) is None:
+        return "nothing (values live)"
+    changed = getattr(rec, "changed", None)
+    if "prior_version" in flags and changed is not None:
+        return ", ".join(changed) if changed else "nothing read"
+    return ""
+
+
+def values_live(rec):
+    """True for a record that tells nothing the table does not show now: deleted, and the
+    same values are live under another rowid ('inserted again')."""
+    return "content_live" in (getattr(rec, "flags", ()) or ()) and \
+        getattr(rec, "index", None) is None
 
 
 def live_check_text(stats):
@@ -136,6 +179,11 @@ class ForensicsTab(ttk.Frame):
         self.app = app
         self._runner = Runner(self, "forensics", release=app._release_worker_connection)
         self._stop = False
+        # each job has its own stop flag (a new job must never clear the flag of one still
+        # stopping) and a number: the result of a job that is no longer the current one -
+        # another database became active meanwhile - is dropped, never shown as this one's
+        self._job_flag = [False]
+        self._job_gen = 0
         self._progress = (0, 0)
         self._records = []
         self._record_view = []           # the records listed in the grid (its '#' column)
@@ -177,6 +225,7 @@ class ForensicsTab(ttk.Frame):
     def reset(self):
         """Forget everything shown (another database is being opened, or none)."""
         self.stop()
+        self._drop_running_job()
         self._records, self._dropped, self._findings, self._history = [], [], None, None
         self.carve_grid.set_source(None)
         if hasattr(self, "rec_tree"):
@@ -246,7 +295,21 @@ class ForensicsTab(ttk.Frame):
                 pass
             self._auto_after = None
         self._stop = True
+        self._job_flag[0] = True
         self._runner.cancel()
+
+    def _drop_running_job(self):
+        """The running job's result belongs to what is being forgotten: it is dropped when
+        it comes (its worker ends on its own, stopped), and the tab is free for the next."""
+        if not self._busy:
+            return
+        self._job_gen += 1
+        self._busy = False
+        self.bar.configure(value=0)
+        for w in (self._stop_btn, self.bar, self.job_lbl):
+            self._topbar.show(w, False)
+        self._topbar.show(self._intro, True)
+        self.job_lbl.configure(text="")
 
     def worker_threads(self):
         return self._runner.threads()
@@ -255,24 +318,31 @@ class ForensicsTab(ttk.Frame):
         """Run fn(cancel, progress) on the worker thread, then done(result) on the Tk thread.
         what: the job's name beside the progress bar ('Recovering deleted records')."""
         self._stop = False
+        flag = self._job_flag = [False]
+        self._job_gen += 1
+        gen = self._job_gen
         self._progress = (0, 0)
         started = time.time()
         self._job_what, self._job_started = what, started
         status.configure(text="%s…" % what)
         self.job_lbl.configure(text="%s…" % what)
         self.bar.configure(value=0, maximum=1)
+        self._topbar.show(self._intro, False)
         self._topbar.show(self.job_lbl, True)
         self._topbar.show(self.bar, True)
 
         def job():
-            return fn(lambda: self._stop, self._set_progress)
+            return fn(lambda: flag[0], self._set_progress)
 
         def finished(result, error):
+            if gen != self._job_gen:
+                return                  # superseded (another database is shown): dropped
             self._busy = False
             self.bar.configure(value=0)
             self._topbar.show(self._stop_btn, False)
             self._topbar.show(self.bar, False)
             self._topbar.show(self.job_lbl, False)
+            self._topbar.show(self._intro, True)
             self.job_lbl.configure(text="")
             if error is not None:
                 status.configure(text="Failed: %s (logged under Issues)" % error)
@@ -328,10 +398,11 @@ class ForensicsTab(ttk.Frame):
     def _build(self):
         top = FlowFrame(self)
         top.pack(fill="x", padx=8, pady=(6, 2))
-        top.add(ttk.Label(top, text="Recover what the database no longer shows. Everything is "
-                                    "read-only.", style="M.TLabel"))
+        self._intro = top.add(ttk.Label(top, text="Recover what the database no longer "
+                                                  "shows. Everything is read-only.",
+                                        style="M.TLabel"))
         # the running job's name, its progress and Stop
-        self.job_lbl = top.add(ttk.Label(top, text="", style="M.TLabel"), gap=16,
+        self.job_lbl = top.add(ttk.Label(top, text="", style="M.TLabel"), gap=0,
                                visible=False)
         self.bar = top.add(ttk.Progressbar(top, mode="determinate", length=160), gap=6,
                            visible=False)
@@ -365,6 +436,11 @@ class ForensicsTab(ttk.Frame):
         self.nb.hide(self._freed_page)
         self.nb.bind("<<NotebookTabChanged>>", self._on_page)
 
+    def share_crumb_line(self, crumb):
+        """Put the tab's own line (what it does, the running job, Export) on the breadcrumb's
+        line: one line less above the records on a short screen."""
+        crumb.share(self._topbar)
+
     def _page(self, title):
         f = ttk.Frame(self.nb)
         self.nb.add(f, text="  %s  " % title)
@@ -377,12 +453,14 @@ class ForensicsTab(ttk.Frame):
         widget.insert("1.0", text)
         widget.configure(state="disabled")
 
-    def _tree(self, parent, columns, widths, height=8, noun="line"):
-        """A list with its search field above it (the one SearchBox: live, N of M)."""
+    def _tree(self, parent, columns, widths, height=8, noun="line", search=True):
+        """A list with its search field above it (the one SearchBox: live, N of M);
+        search=False: a list of a few lines, no field (a line less on a short screen)."""
         box = ttk.Frame(parent)
-        search = SearchBox(box, placeholder="Find in this list…", delay=0, find_button=False,
-                           width=24)
-        search.pack(fill="x", pady=(0, 2))
+        if search:
+            search = SearchBox(box, placeholder="Find in this list…", delay=0,
+                               find_button=False, width=24)
+            search.pack(fill="x", pady=(0, 2))
         inner = ttk.Frame(box)
         inner.pack(fill="both", expand=True)
         tree = ttk.Treeview(inner, columns=[c for c, _t in columns], show="headings",
@@ -395,7 +473,8 @@ class ForensicsTab(ttk.Frame):
         ysb.pack(side="right", fill="y")
         tree.pack(fill="both", expand=True)
         TreeviewTooltip(tree)
-        tree.search_filter = TreeFilter(tree, search, noun)
+        if search:
+            tree.search_filter = TreeFilter(tree, search, noun)
         return box, tree
 
     # -- deleted records -------------------------------------------------------
@@ -403,16 +482,19 @@ class ForensicsTab(ttk.Frame):
         row = FlowFrame(f)
         row.pack(fill="x", pady=(6, 2), padx=4)
         row.add(ttk.Label(row, text="Table:"))
-        self.carve_table = row.add(SearchableCombobox(row, state="readonly", width=28,
+        self.carve_table = row.add(SearchableCombobox(row, state="readonly", width=20,
                                                 values=["All tables"]), gap=2)
         self.carve_table.set("All tables")
+        ToolTip(self.carve_table, "The table to recover records of: All tables, or one table "
+                                  "(quicker on a big database). The list below the controls "
+                                  "then shows the records found per table.")
         row.add(ttk.Label(row, text="Show:"), gap=10)
-        self.carve_conf = row.add(SearchableCombobox(row, state="readonly", width=16,
+        self.carve_conf = row.add(SearchableCombobox(row, state="readonly", width=12,
                                                values=[m[0] for m in MIN_CONFIDENCE]), gap=2)
         self.carve_conf.set(MIN_CONFIDENCE[0][0])
         self.carve_conf.bind("<<ComboboxSelected>>", lambda e: self._show_records())
         row.add(ttk.Label(row, text="Time limit:"), gap=10)
-        self.carve_time = row.add(SearchableCombobox(row, state="readonly", width=10,
+        self.carve_time = row.add(SearchableCombobox(row, state="readonly", width=9,
                                                values=[t[0] for t in TIME_LIMITS]), gap=2)
         self.carve_time.set(TIME_LIMITS[1][0])
         # where to look: every place by default, the choice behind one menu button that
@@ -437,8 +519,6 @@ class ForensicsTab(ttk.Frame):
         self._update_look_label()
         row.add(ttk.Button(row, text="Recover deleted records", style="P.TButton",
                            command=self.start_carve), gap=10)
-        frow = ttk.Frame(f)
-        frow.pack(fill="x", padx=4, pady=2)
         self.carve_status = wrap_to_width(ttk.Label(f, text="No scan yet \u2014 press \u2018Recover deleted records\u2019 to carve the free pages for deleted rows.",
                                                     style="M.TLabel"))
         self.carve_status.pack(fill="x", padx=4)
@@ -449,8 +529,8 @@ class ForensicsTab(ttk.Frame):
         left = ttk.Frame(pane)
         pane.add(left, weight=0)
         box, self.carve_overview = self._tree(
-            left, (("table", "Table"), ("live", "Live rows"), ("rec", "Recovered"),
-                   ("high", "High")), (150, 72, 72, 48), height=12, noun="table")
+            left, (("table", "Table"), ("live", "Live"), ("rec", "Recovered"),
+                   ("high", "High")), (112, 44, 80, 48), height=12, noun="table")
         box.pack(fill="both", expand=True)
         self.carve_overview.tag_configure("found", foreground=K["danger_text"])
         self.carve_overview.tag_configure("empty", foreground=K["muted_text"])
@@ -465,6 +545,37 @@ class ForensicsTab(ttk.Frame):
                                    on_context_menu=self._carve_menu,
                                    row_style=self._carve_row_style,
                                    on_selection=lambda _s: self._show_selected_record())
+        # its find field above it, level with the tables list's and the record's; before it
+        # the button that shows / hides the tables list (hidden by itself on a narrow
+        # window: the records get its width)
+        mtop = ttk.Frame(mid)
+        mtop.pack(side="top", fill="x", pady=(0, 2))
+        self._tables_btn = ttk.Button(mtop, text="\u25c2 Tables", style="Small.TButton",
+                                      command=self._toggle_tables)
+        self._tables_btn.pack(side="left", padx=(2, 4))
+        ToolTip(self._tables_btn, "Show or hide the list of tables with their live rows and "
+                                  "the records recovered for each (click a table there to "
+                                  "list only its records, in its own columns). Hidden by "
+                                  "itself on a narrow window.")
+        self._tables_choice = None      # None: by the window's width; True / False: chosen
+        self._tables_shown = True
+        # records whose values are all in the table now (an app that saves the same row
+        # again leaves many): hidden on request, the box saying how many there are
+        self.hide_live_var = tk.BooleanVar(value=False)
+        self.hide_live_cb = ttk.Checkbutton(mtop, text="Hide values still live",
+                                            variable=self.hide_live_var,
+                                            command=self._show_records)
+        self.hide_live_cb.pack(side="left", padx=(0, 6))
+        ToolTip(self.hide_live_cb, "Hide the records whose values are all in the table now: "
+                                   "rows deleted and inserted again with the same values "
+                                   "under another row id (State 'inserted again'). They show "
+                                   "that a row was saved again, nothing the table does not "
+                                   "hold. The number is how many there are; 'Differs from "
+                                   "live' says for each older version which columns "
+                                   "changed.")
+        self.carve_search = grid_search(mtop, self.carve_grid, width=24,
+                                        placeholder="Find records (words, all must match)…")
+        self.carve_search.pack(side="left", fill="x", expand=True, padx=(0, 2))
         self.carve_grid.pack(fill="both", expand=True)
         right = ttk.Frame(pane)
         pane.add(right, weight=1)
@@ -478,9 +589,6 @@ class ForensicsTab(ttk.Frame):
         pane.bind("<Configure>", self._size_carve_panes, add="+")
         pane.bind("<ButtonRelease-1>", lambda e: setattr(self, "_carve_dragged", True),
                   add="+")
-        self.carve_search = grid_search(frow, self.carve_grid, width=36,
-                                        placeholder="Find records (words, all must match)…")
-        self.carve_search.pack(side="left", padx=4, fill="x", expand=True)
         self.carve_filter = self.carve_search.var
 
     def _size_carve_panes(self, _e=None):
@@ -498,13 +606,42 @@ class ForensicsTab(ttk.Frame):
         if w == getattr(self, "_carve_sized_w", None):
             return                      # the panes' own re-layout, not a new width: setting
         self._carve_sized_w = w         # the sashes again would loop (see the docstring)
+        self._place_carve_panes(w)
+
+    TABLES_LIST_MIN_W = 1000        # px of the three panes: below it the tables list hides
+
+    def _place_carve_panes(self, w):
+        """The tables list shown or hidden (by the width, or as chosen with its button) and
+        the sashes set for the panes shown."""
+        pane = self._carve_pane
+        want = self._tables_choice if self._tables_choice is not None \
+            else w >= self.TABLES_LIST_MIN_W
         try:
-            left = min(self._carve_left.winfo_reqwidth(), int(w * 0.34))
+            if want != self._tables_shown:
+                if want:
+                    pane.insert(0, self._carve_left, weight=0)
+                else:
+                    pane.forget(self._carve_left)
+                self._tables_shown = want
+                self._tables_btn.configure(text="\u25c2 Tables" if want else "Tables \u25b8")
+                pane.update_idletasks()
             right = min(400, int(w * 0.30))
-            pane.sashpos(0, left)
-            pane.sashpos(1, max(left + 280, w - right))
+            if want:
+                tree = self.carve_overview
+                cols = sum(int(tree.column(c, "width")) for c in tree["columns"])
+                left = min(max(self._carve_left.winfo_reqwidth(), cols + 26), int(w * 0.34))
+                pane.sashpos(0, left)
+                pane.sashpos(1, max(left + 280, w - right))
+            else:
+                pane.sashpos(0, max(280, w - right))
         except tk.TclError:
             pass
+
+    def _toggle_tables(self):
+        self._tables_choice = not self._tables_shown
+        w = self._carve_pane.winfo_width()
+        if w >= 600:
+            self._place_carve_panes(w)
 
     # -- recovery on open ----------------------------------------------------------------
     AUTO_DELAY_MS = 3000            # after opening: the first screens first
@@ -521,6 +658,11 @@ class ForensicsTab(ttk.Frame):
                 pass
         self._auto_after = None
         if not self.db.ok:
+            return
+        session = self.db.session
+        if getattr(self.db, "recovered_full", lambda: None)() is not None:
+            # recovered before in this session: shown again at once (no limit applies)
+            self._auto_after = self.after_idle(lambda: self._auto_recover(session))
             return
         size = self._evidence_size()
         cap = limits.get("auto_recover_bytes")
@@ -573,11 +715,28 @@ class ForensicsTab(ttk.Frame):
             return
         self.start_history_overview()
 
+    AUTO_RECOVER_RETRY_MS = 2000    # another job of this database runs: recover after it
+
     def _auto_recover(self, session):
         self._auto_after = None
-        if not self.db.ok or self.db.session is not session or self._busy or self._scanned:
+        if not self.db.ok or self.db.session is not session or self._scanned:
+            return
+        if self.adopt_kept():
+            return
+        ov = getattr(self.app, "_overview", None)
+        if self._busy or (ov is not None and ov.recovering_db(self.db)):
+            # another job of this database (or the Overview recovering it): after it
+            self._auto_after = self.after(self.AUTO_RECOVER_RETRY_MS,
+                                          lambda: self._auto_recover(session))
             return
         self.start_carve()
+
+    def recover_settings(self):
+        """(places to look in, time limit in seconds, index entries): what a recovery started
+        now would use - the Overview recovers the rest of a case with the same."""
+        sources = [k for k, v in self.source_vars.items() if v.get()]
+        return (sources, dict(TIME_LIMITS).get(self.carve_time.get(), 300),
+                self.index_entries_var.get())
 
     def _evidence_size(self):
         try:
@@ -649,11 +808,20 @@ class ForensicsTab(ttk.Frame):
         self.rec_title.pack(fill="x", padx=4, pady=(0, 2))
         self.rec_where = wrap_to_width(ttk.Label(f, text="", style="M.TLabel"))
         self.rec_where.pack(fill="x", padx=4)
+        # where it was found stays in view; its reasons beyond the first in the hover (a
+        # short screen keeps room for the values), all of them in Open…
+        self._rec_where_tip = ToolTip(self.rec_where, "")
         # what an index entry is, and what the database's triggers do to this table's rows:
         # shown only when it applies
         self.rec_note = wrap_to_width(ttk.Label(f, text="", style="M.TLabel"))
         self._rec_note_shown = False
         self._rec_where_widget = self.rec_where
+        # an older version: how it differs from the row the table has now (said first, the
+        # live values in their own column beside the record's, the changed lines marked)
+        self.rec_diff = wrap_to_width(ttk.Label(f, text="", style="M.TLabel",
+                                                font=F["body_bold"],
+                                                foreground=K["warning"]))
+        self._rec_diff_shown = False
         # the buttons first, at the bottom: a narrow panel wraps them to two lines and the
         # column list above gives way (packed after them), so no button is ever cut off
         btns = FlowFrame(f)
@@ -668,9 +836,11 @@ class ForensicsTab(ttk.Frame):
             b.state(["disabled"])
             self.rec_buttons[key] = b
         box, self.rec_tree = self._tree(f, (("col", "Column"), ("value", "Value"),
-                                            ("date", "Date (UTC)")), (120, 260, 200),
-                                        height=12, noun="column")
+                                            ("now", "Live now"), ("date", "Date (UTC)")),
+                                        (120, 260, 200, 200), height=12, noun="column")
         box.pack(fill="both", expand=True, padx=2, pady=2)
+        self.rec_tree.tag_configure("changed", background=K["warning_soft"])
+        self.rec_tree.tag_configure("same", foreground=K["muted_text"])
         from parts import HoverCard
         HoverCard(self.rec_tree, self._rec_hover)   # a narrow panel cuts values: whole here
         self.rec_tree.bind("<Double-1>", self._rec_open_value)
@@ -695,8 +865,11 @@ class ForensicsTab(ttk.Frame):
             self.rec_title.configure(text="Select a record")
             self.rec_where.configure(text="")
             self._set_rec_note("")
+            self._set_rec_diff("")
+            self._rec_live = None
             return
         self._set_rec_note(self._record_note(rec))
+        live = self._rec_live = self._live_values(rec)
         if rec.table is None or rec.rowid is None:
             self.rec_buttons["history"].state(["disabled"])
         self.rec_title.configure(text="%s \u2014 %s, %s confidence" % (
@@ -706,27 +879,87 @@ class ForensicsTab(ttk.Frame):
         if rec.rowid is not None:
             bits.append("rowid %s" % rec.rowid)
         if rec.reasons:
-            bits.append("; ".join(rec.reasons))
+            more = len(rec.reasons) - 1
+            bits.append(rec.reasons[0] + (" (+%d more: hover)" % more if more else ""))
         self.rec_where.configure(text=" \u00b7 ".join(bits))
+        self._rec_where_tip.text = "Why this record is what it says:\n- " + \
+            "\n- ".join(rec.reasons) if rec.reasons else ""
+        changed = []
         for i, (c, v) in enumerate(zip(rec.columns, rec.values)):
-            tree.insert("", "end", iid=str(i), values=(c, vb(v),
-                                                       date_reading(self.db, rec.table, c, v)))
+            now, tags = "", ()
+            if live is not None and c in live:
+                now = vb(live[c])
+                if value_key(v) != value_key(live[c]):
+                    changed.append(c)
+                    tags = ("changed",)
+                else:
+                    tags = ("same",)
+            tree.insert("", "end", iid=str(i), tags=tags, values=(
+                c, vb(v), now, date_reading(self.db, rec.table, c, v)))
+        if live is None:
+            self._set_rec_diff("")
+        else:
+            rid = self._rec_live_rowid
+            which = "the live row (rowid %s)" % rid if rid == rec.rowid else \
+                "the live row (rowid %s, same unique key)" % rid
+            if changed:
+                self._set_rec_diff("%d of %d columns differ from %s: %s" % (
+                    len(changed), len(rec.columns), which, ", ".join(changed)))
+            else:
+                self._set_rec_diff("Same values as %s in every column read" % which)
         self._fit_rec_columns()
 
+    def _live_values(self, rec):
+        """{column: value} of the live row an older version is an older version of (same
+        table, same rowid), or None: not an older version, or no such live row."""
+        rowid = getattr(rec, "live_rowid", None)
+        if rowid is None:
+            rowid = rec.rowid
+        if record_state(rec) != "older version" or rec.table is None or rowid is None:
+            return None
+        session = getattr(self.db, "session", None) if self.db.ok else None
+        if session is None:
+            return None
+        try:
+            row = session.forensics.live.row_of(rec.table, rowid)
+            info = session.schema.get(rec.table)
+        except Exception:               # noqa: BLE001 - shown without the comparison then
+            return None
+        if row is None or info is None:
+            return None
+        self._rec_live_rowid = rowid
+        return dict(zip(info.column_names, row))
+
+    def _set_rec_diff(self, text):
+        self.rec_diff.configure(text=text)
+        if text and not self._rec_diff_shown:
+            self.rec_diff.pack(fill="x", padx=4, pady=(2, 0), before=self.rec_where)
+        elif not text and self._rec_diff_shown:
+            self.rec_diff.pack_forget()
+        self._rec_diff_shown = bool(text)
+
     def _rec_hover(self, iid):
-        """A line of the record panel, whole: column, value (up to HOVER_CHARS), date."""
+        """A line of the record panel, whole: column, value (up to HOVER_CHARS), the live
+        row's value (an older version), date."""
         if not iid:
             return None
-        col, value, date = (self.rec_tree.item(iid, "values") or ("", "", ""))[:3]
-        text = str(value)
-        if len(text) > HOVER_CHARS:
-            text = text[:HOVER_CHARS] + "… (%s characters: Open… shows all)" % format(
-                len(text), ",")
-        return "%s\n%s%s" % (col, text, "\n" + date if date else "")
+        tree = self.rec_tree
+        col, value, now, date = (tree.set(iid, k) for k in ("col", "value", "now", "date"))
+
+        def whole(v):
+            v = str(v)
+            if len(v) > HOVER_CHARS:
+                v = v[:HOVER_CHARS] + "… (%s characters: Open… shows all)" % format(len(v), ",")
+            return v
+        live = ""
+        if getattr(self, "_rec_live", None) is not None and col in self._rec_live:
+            live = "\nLive row now: " + whole(now) + (
+                "  (changed)" if "changed" in tree.item(iid, "tags") else "  (the same)")
+        return "%s\n%s%s%s" % (col, whole(value), live, "\n" + date if date else "")
 
     # px; Tk stretches them to fill a wider panel but never shrinks them below these, so
     # together they fit the narrowest panel (180 px) - a small screen gives a narrow one
-    REC_COLUMN_BASE = {"col": 60, "value": 55, "date": 60}
+    REC_COLUMN_BASE = {"col": 60, "value": 55, "now": 55, "date": 60}
 
     def _fit_rec_columns(self):
         """The record's columns fill the panel: the Date column only when a value reads as a
@@ -735,7 +968,12 @@ class ForensicsTab(ttk.Frame):
         fixed widths put the Date column past a narrow panel's edge."""
         tree = self.rec_tree
         dated = any(tree.set(i, "date") for i in tree.get_children())
-        want = ("col", "value", "date") if dated else ("col", "value")
+        # an older version: the live values beside the record's (its dates in the hover,
+        # a narrow panel has no room for a fourth column)
+        if getattr(self, "_rec_live", None) is not None:
+            want = ("col", "value", "now")
+        else:
+            want = ("col", "value", "date") if dated else ("col", "value")
         if tuple(tree["displaycolumns"]) != want:
             tree.configure(displaycolumns=want)
         if not getattr(self, "_rec_base_set", False):
@@ -743,8 +981,17 @@ class ForensicsTab(ttk.Frame):
                 tree.column(c, width=w, minwidth=40, stretch=True)
             self._rec_base_set = True
 
+    REC_NOTE_CHARS = 130            # of the note in view; the whole note in its hover
+
     def _set_rec_note(self, text):
-        self.rec_note.configure(text=text)
+        short = text
+        if len(text) > self.REC_NOTE_CHARS:
+            short = text[:self.REC_NOTE_CHARS].rsplit(" ", 1)[0] + "… (hover for all)"
+        self.rec_note.configure(text=short)
+        tip = getattr(self, "_rec_note_tip", None)
+        if tip is None:
+            tip = self._rec_note_tip = ToolTip(self.rec_note, "")
+        tip.text = text if short != text else ""
         if text and not self._rec_note_shown:
             self.rec_note.pack(fill="x", padx=4, pady=(2, 0), after=self._rec_where_widget)
         elif not text and self._rec_note_shown:
@@ -953,34 +1200,84 @@ class ForensicsTab(ttk.Frame):
                                     index_entries=index_entries)
 
         def done(result, seconds):
-            self._records = list(result)
-            st = getattr(result, "stats", {}) or {}
-            complete = getattr(result, "complete", True)
-            by = dict((c, sum(1 for r in self._records if r.confidence == c)) for c in CONFIDENCES)
-            entries = sum(1 for r in self._records if getattr(r, "index", None) is not None)
-            self.carve_status.configure(text="%d records (%d high, %d medium, %d low%s) from %s "
-                                             "pages in %.1fs%s" % (
-                len(self._records), by["high"], by["medium"], by["low"],
-                "; %d index entries" % entries if entries else "",
-                st.get("pages", "?"), seconds,
-                "" if complete else " — STOPPED EARLY: %s; the records found until then are "
-                                    "listed" % stop_text(st.get("stopped"))) + live_check_text(st))
-            self._scanned = True
-            if tables is None and complete:
-                db.set_recovered(self._records, sources)     # Search reuses them
-            self._fill_overview()
-            self._show_records()
-            refresh = getattr(self.app, "_refresh_browse_recovered", None)
-            if refresh is not None:
-                refresh()               # Browse offers the table's recovered records
-            query = getattr(self.app, "_query", None)
-            if query is not None:
-                query._fill_tables()    # the Query tab lists them as recovered_<table>
+            self._show_carve_result(db, list(result), getattr(result, "stats", {}) or {},
+                                    getattr(result, "complete", True), seconds, tables, sources)
+        ov = getattr(self.app, "_overview", None)
+        if ov is not None and ov.recovering_db(db):
+            self.carve_status.configure(text="This database is being recovered from the "
+                                             "Overview ('Recover the other …'): its records "
+                                             "are shown here when that ends.")
+            return
         self._run("carve", work, done, self.carve_status, "Recovering deleted records")
+        self._tell_overview()           # 'recovering…' in its Recovered column
+
+    def _show_carve_result(self, db, records, st, complete, seconds, tables, sources,
+                           kept=False):
+        """A recovery's records listed, its line said, and (every table) kept for the
+        session; kept: they were recovered before (here, or by the Overview)."""
+        self._records = records
+        by = dict((c, sum(1 for r in self._records if r.confidence == c)) for c in CONFIDENCES)
+        entries = sum(1 for r in self._records if getattr(r, "index", None) is not None)
+        self.carve_status.configure(text="%d records (%d high, %d medium, %d low%s) from %s "
+                                         "pages in %.1fs%s" % (
+            len(self._records), by["high"], by["medium"], by["low"],
+            "; %d index entries" % entries if entries else "",
+            pages_text(st, complete), seconds,
+            "" if complete else " — STOPPED EARLY: %s; the records found until then are "
+                                "listed%s" % (stop_text(st.get("stopped")),
+                                              early_hint(st))) + live_check_text(st)
+            + (" — recovered earlier in this session" if kept else ""))
+        self._scanned = True
+        if tables is None and not kept:
+            # kept for the session (Search reuses complete ones; this tab shows them
+            # again at once; the Overview counts them)
+            db.keep_recovered(self._records, complete, st, sources, seconds)
+        self._tell_overview()
+        self._fill_overview()
+        self._show_records()
+        refresh = getattr(self.app, "_refresh_browse_recovered", None)
+        if refresh is not None:
+            refresh()               # Browse offers the table's recovered records
+        query = getattr(self.app, "_query", None)
+        if query is not None:
+            query._fill_tables()    # the Query tab lists them as recovered_<table>
+
+    def adopt_kept(self):
+        """The active database's records recovered already in this session (here before, or
+        by the Overview): shown at once instead of recovering them again. True if shown."""
+        db = self.db
+        kept = db.recovered_full() if db.ok and hasattr(db, "recovered_full") else None
+        if kept is None or self._scanned or self._busy:
+            return False
+        self._show_carve_result(db, list(kept["records"]), kept["stats"], kept["complete"],
+                                kept["seconds"], None, kept["sources"], kept=True)
+        return True
+
+    def recovering(self):
+        """True while deleted records of the active database are being recovered."""
+        return bool(self._busy) and \
+            getattr(self, "_job_what", "") == "Recovering deleted records"
+
+    def _tell_overview(self):
+        refresh = getattr(self.app, "_refresh_recover_label", None)
+        if refresh is not None:
+            refresh()                   # Search's 'Recovered records (N)'
+        ov = getattr(self.app, "_overview", None)
+        if ov is not None:
+            try:
+                ov.refresh_counts()
+            except tk.TclError:
+                pass
 
     def _shown_records(self):
         allowed = dict(MIN_CONFIDENCE).get(self.carve_conf.get(), CONFIDENCES)
-        return [r for r in self._records if r.confidence in allowed]
+        recs = [r for r in self._records if r.confidence in allowed]
+        n = sum(1 for r in recs if values_live(r))
+        self.hide_live_cb.configure(text="Hide values still live (%s)" % format(n, ",")
+                                    if n else "Hide values still live")
+        if self.hide_live_var.get():
+            recs = [r for r in recs if not values_live(r)]
+        return recs
 
     def _show_records(self):
         """The records listed: every table's with a Values column, or with one table chosen
@@ -996,29 +1293,37 @@ class ForensicsTab(ttk.Frame):
                 for c in r.columns:
                     if c not in cols:
                         cols.append(c)
-            head = [RID, "State", "Confidence", "Row ID", "Source", "Where", "Byte offset"]
+            # the record's own values first, where it was found after them: on a narrow
+            # window the values are what is in view
+            head = [RID, "State", "Row ID"]
+            tail = ["Differs from live", "Confidence", "Source", "Where", "Byte offset"]
             for i, r in enumerate(recs):
                 vals = dict(zip(r.columns, r.values))
-                rows.append(([i + 1, record_state(r), r.confidence,
-                              "" if r.rowid is None else r.rowid, r.prov.source,
-                              r.prov.where(), self._byte_offset(r)]
-                             + [vals.get(c) for c in cols], ()))
-            src = ListSource(head + cols, rows, note="")
+                rows.append(([i + 1, record_state(r), "" if r.rowid is None else r.rowid]
+                             + [vals.get(c) for c in cols]
+                             + [differs_text(r), r.confidence, r.prov.source, r.prov.where(),
+                                self._byte_offset(r)], ()))
+            src = ListSource(head + cols + tail, rows, note="")
         else:
             for i, r in enumerate(recs):
                 p = r.prov
-                rows.append(([i + 1, record_state(r), r.confidence,
+                rows.append(([i + 1, record_state(r),
                               getattr(r, "label", r.table) or "(unknown)",
+                              values_preview(r.columns, r.values), differs_text(r),
+                              r.confidence,
                               "" if r.rowid is None else r.rowid, p.source, p.where(),
-                              self._byte_offset(r), ", ".join(sorted(r.flags)),
-                              values_preview(r.columns, r.values)], ()))
-            src = ListSource([RID, "State", "Confidence", "Table", "Row ID", "Source", "Where",
-                              "Byte offset", "Flags", "Values"], rows, note="")
+                              self._byte_offset(r), ", ".join(sorted(r.flags))], ()))
+            src = ListSource([RID, "State", "Table", "Values", "Differs from live",
+                              "Confidence", "Row ID", "Source", "Where", "Byte offset",
+                              "Flags"], rows, note="")
         self._record_view = recs
         self.carve_grid.set_source(src)
         # the record's own columns must be in view: the columns about the record stay narrow
-        for name, w in (("State", 96), ("Confidence", 80), ("Table", 150), ("Row ID", 60),
-                        ("Source", 86), ("Where", 150), ("Byte offset", 92), ("Flags", 110)):
+        self.carve_grid.set_column_width(0, 58)         # the record's number
+        for name, w in (("State", 112), ("Confidence", 96), ("Table", 130), ("Values", 320),
+                        ("Differs from live", 170),
+                        ("Row ID", 60), ("Source", 86), ("Where", 150), ("Byte offset", 92),
+                        ("Flags", 110)):
             if name in src.columns():
                 self.carve_grid.set_column_width(src.columns().index(name), w)
         self._show_record_panel(None)
@@ -1241,22 +1546,27 @@ class ForensicsTab(ttk.Frame):
                                                 ("versions", "Versions"),
                                                 ("deleted", "Deleted"), ("reuse", "Key reused"),
                                                 ("walonly", "Only in WAL"), ("span", "Seen in")),
-                                         (160, 110, 70, 70, 160, 90, 260))
+                                         (160, 110, 70, 70, 160, 90, 260), height=4)
         self.keys_tree.column("versions", anchor="e", stretch=False)
         self.keys_tree.column("span", stretch=True)
-        box.pack(fill="both", expand=True)
-        wrap_to_width(ttk.Label(top, style="M.TLabel", text=(
+        # what 'Seen in' means: one line (whole in its hover), packed first at the bottom so
+        # the list above gives way, never this line
+        from widgets import ElideLabel
+        ElideLabel(top, style="M.TLabel", text=(
             "Seen in: the oldest \u2192 newest place a version of the row was found - journal "
             "(before the last transaction), stale (an earlier use of the WAL file), main (the "
             "main file), committed (the WAL up to its last commit), uncommitted (written "
-            "after it; SQLite never shows these)."))).pack(fill="x", padx=4, pady=(2, 0))
+            "after it; SQLite never shows these).")).pack(side="bottom", fill="x", padx=4,
+                                                          pady=(2, 0))
+        box.pack(fill="both", expand=True)
         self.keys_tree.bind("<<TreeviewSelect>>", self._on_key)
         mid = ttk.Frame(pane)
         pane.add(mid, weight=1)
         box, self.versions_tree = self._tree(mid, (("n", "#"), ("era", "Version"), ("where", "Where"),
                                                    ("commit", "Commit"), ("changed", "Changed"),
                                                    ("note", "Note")),
-                                             (40, 110, 220, 70, 260, 260))
+                                             (40, 110, 220, 70, 260, 260), height=3,
+                                             search=False)       # a row's few versions
         box.pack(fill="both", expand=True)
         self.versions_tree.tag_configure("gone", foreground=C["red"])
         self.versions_tree.tag_configure("current", background=K["success_soft"])
@@ -1265,13 +1575,29 @@ class ForensicsTab(ttk.Frame):
         pane.add(low, weight=1)
         box, self.values_tree = self._tree(low, (("col", "Column"), ("value", "Value"),
                                                  ("type", "Type"), ("date", "Date (UTC)")),
-                                           (180, 420, 80, 240))
-        box.pack(fill="both", expand=True)
+                                           (180, 420, 80, 240), height=4)
         self.values_tree.tag_configure("changed", background=K["highlight"])
         self.values_tree.bind("<Double-1>", self._on_history_value)
         self.values_tree.bind("<Button-3>", self._history_value_menu)
+        # the buttons first, at the bottom: on a short screen the list above gives way,
+        # no button is cut off
         vbar = FlowFrame(low)
-        vbar.pack(fill="x", pady=(2, 0))
+        vbar.pack(side="bottom", fill="x", pady=(2, 0))
+        box.pack(fill="both", expand=True)
+        # the panes start at what they ask for, which a short screen does not have: the
+        # changed rows (what the page lists) ~42%, a row's versions ~20%, its values the rest
+        self._hist_pane, self._hist_split = pane, False
+
+        def first_split(e):
+            if self._hist_split or e.height < 240:
+                return
+            self._hist_split = True
+            try:
+                pane.sashpos(0, int(e.height * 0.42))
+                pane.sashpos(1, int(e.height * 0.62))
+            except tk.TclError:
+                pass
+        pane.bind("<Configure>", first_split, add="+")
         for text, cmd in (("Copy value", self._history_copy_value),
                           ("Copy this version", self._history_copy_version),
                           ("Copy every version (CSV)", self._history_copy_all),

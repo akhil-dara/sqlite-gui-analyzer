@@ -112,11 +112,28 @@ class WalTab(ttk.Frame):
 
     # -- layout ---------------------------------------------------------------------------------
     def _build(self):
-        head = FlowFrame(self)
+        # the tab's own line (shared with the breadcrumb, see share_crumb_line): the WAL in
+        # numbers, and what applies to the whole tab
+        head = self._head = FlowFrame(self)
         head.pack(fill="x", padx=10, pady=(8, 2))
-        head.add(ttk.Label(head, text="WAL (write-ahead log)", style="B.TLabel"))
-        self.summary = wrap_to_width(ttk.Label(self, text="", style="M.TLabel"))
-        self.summary.pack(fill="x", padx=10)
+        self.summary = head.add(ttk.Label(head, text="", style="M.TLabel", justify="left"))
+        # never cut: it wraps to the line's width (a narrow window gives it two lines)
+        head.bind("<Configure>", lambda e: self.summary.configure(
+            wraplength=max(200, e.width - 8)), add="+")
+        ToolTip(self.summary, "The write-ahead log next to the database: its frames by state "
+                              "(current, superseded, ...), commits, size and page size")
+        self.stats_btn = head.add(ttk.Button(head, text="Per-table statistics ▸",
+                                             style="Small.TButton",
+                                             command=self._toggle_stats), gap=12,
+                                  visible=False)
+        self.export_btn = head.add(ttk.Button(head, text="Export ▾", style="Small.TButton"),
+                                   gap=4, visible=False)
+        self.tech_btn = head.add(ttk.Button(head, text="Technical details",
+                                            style="Small.TButton", command=self.show_header),
+                                 gap=4, visible=False)
+        # the rows below are packed in order after this (a frame of no height)
+        self._anchor = ttk.Frame(self, height=1)
+        self._anchor.pack(fill="x")
         # the WAL file could not be read: said here, the rest of the tab is empty
         self.problem = wrap_to_width(tk.Label(self, text="", bg=C["rl"], fg=C["red"],
                                               anchor="w", justify="left",
@@ -124,21 +141,19 @@ class WalTab(ttk.Frame):
 
         # the time machine: the database as of an earlier commit (opened beside it)
         tm = self.tm_row = FlowFrame(self)
-        tm.add(ttk.Label(tm, text="Time machine: see the database as it was at"))
+        tm.add(ttk.Label(tm, text="Time machine: the database as it was at"))
         self.tm_var = tk.StringVar()
         self.tm_combo = tm.add(SearchableCombobox(tm, textvariable=self.tm_var,
                                                   state="readonly", width=34), gap=6)
         self.tm_btn = tm.add(ttk.Button(tm, text="Open it beside this one",
                                         style="Small.TButton", command=self.open_as_of), gap=6)
-        self.tm_note = tm.add(ttk.Label(tm, text="", style="M.TLabel"), gap=8)
+        self.tm_note = None             # said in the dropdown's tooltip (a line less)
+        self._tm_tip = ToolTip(self.tm_combo, "")
         ToolTip(self.tm_btn, "Opens the same files read-only as a second database of the "
                              "case, with the WAL applied only up to that commit: Browse, Search, "
                              "the Query tab (also both together) and Recover work on it")
 
-        # per-table statistics, collapsed
-        self.stats_btn = ttk.Button(self, text="▶ Per-table statistics",
-                                    command=self._toggle_stats)
-        self.stats_btn.pack(anchor="w", padx=10, pady=(2, 0))
+        # per-table statistics, collapsed (its button is on the tab's line)
         self.stats_box = ttk.Frame(self)
         self.stats_open = False
 
@@ -173,14 +188,12 @@ class WalTab(ttk.Frame):
         self.page_entry = bar.add(ttk.Entry(bar, textvariable=self.page_var, width=7), gap=2)
         self.page_var.trace_add("write", lambda *_a: self._filters_changed())
         self.page_note = bar.add(ttk.Label(bar, text="", foreground=C["red"]), gap=2)
-        self.export_btn = bar.add(ttk.Button(bar, text="Export ▾"), gap=12)
         self.export_menu = tk.Menu(self, tearoff=0)
         self.export_menu.add_command(label="Frames (CSV/JSON)…", command=self.export_frames)
         self.export_menu.add_command(label="Records (CSV/JSON)…", command=self.export_records)
         self.export_menu.add_command(label="BLOBs as files…", command=self.export_blobs)
         self.export_btn.configure(command=lambda: self.app._post_menu(self.export_menu,
                                                                       self.export_btn))
-        bar.add(ttk.Button(bar, text="Technical details", command=self.show_header), gap=4)
 
         # frames view: the list, and the selected frame below
         self.frames_pane = ttk.PanedWindow(self, orient="vertical")
@@ -254,7 +267,9 @@ class WalTab(ttk.Frame):
         # Stop is only shown while a comparison runs; an idle Stop button is misleading.
         self._rec_stop_btn = rbar.add(ttk.Button(rbar, text="Stop", style="D.TButton",
                                                   command=self.stop), gap=4, visible=False)
-        self.rec_bar = rbar.add(ttk.Progressbar(rbar, mode="determinate", length=140), gap=6)
+        # shown only while a comparison runs (an idle bar is an empty box)
+        self.rec_bar = rbar.add(ttk.Progressbar(rbar, mode="determinate", length=140), gap=6,
+                                visible=False)
         self.rec_status = wrap_to_width(ttk.Label(self.records_box, text="", style="M.TLabel"))
         self.rec_status.pack(fill="x")
         self.rec_grid = DataGrid(self.records_box, frozen=1, on_open_row=self._open_record,
@@ -336,10 +351,8 @@ class WalTab(ttk.Frame):
             self.problem.configure(text=self.absent_text(), bg=K["primary_soft"],
                                    fg=K["primary"])
             if not self.problem.winfo_manager():
-                self.problem.pack(fill="x", padx=10, pady=(4, 2), after=self.summary)
-            for w in (self.stats_btn, self.bar_row, self.frames_pane, self.records_box,
-                      self.tm_row):
-                w.pack_forget()
+                self.problem.pack(fill="x", padx=10, pady=(4, 2), after=self._anchor)
+            self._show_wal_rows(False)
             return
         self.problem.configure(bg=C["rl"], fg=C["red"])
         if problem or not db.has_wal:
@@ -350,17 +363,13 @@ class WalTab(ttk.Frame):
                 "The file itself is untouched and listed with its SHA-256 in Evidence.%s"
                 % (problem or "no frames", "\n%s" % path if path else "")))
             if not self.problem.winfo_manager():
-                self.problem.pack(fill="x", padx=10, pady=(4, 2), after=self.summary)
-            for w in (self.stats_btn, self.bar_row, self.frames_pane, self.records_box,
-                      self.tm_row):
-                w.pack_forget()
+                self.problem.pack(fill="x", padx=10, pady=(4, 2), after=self._anchor)
+            self._show_wal_rows(False)
             return
         if self.problem.winfo_manager():
             self.problem.pack_forget()
         self._fill_time_machine()
-        self.stats_btn.pack(anchor="w", padx=10, pady=(2, 0),
-                            after=self.tm_row if self.tm_row.winfo_manager() else self.summary)
-        self.bar_row.pack(fill="x", padx=10, pady=(4, 2), after=self.stats_btn)
+        self._show_wal_rows(True)
         self._switch_view()
         wp = db.wal
         ws = wp.summary()
@@ -660,6 +669,28 @@ class WalTab(ttk.Frame):
                              command=lambda: self.app.show_row_history(rec["table"], loc))
         self.app.tag_menu(menu, lambda: [entry_from_wal_record(rec)], label="Tag record")
 
+    def share_crumb_line(self, crumb):
+        """The tab's own line (the WAL in numbers, Per-table statistics, Export, Technical
+        details) on the breadcrumb's line: lines less above the frames on a short screen."""
+        crumb.share(self._head)
+
+    def _show_wal_rows(self, shown):
+        """The rows about the WAL's frames (and the line's buttons), in their order: the time
+        machine (when it has commits), the per-table statistics (when opened), the filters;
+        hidden for a database without a readable WAL."""
+        for w in (self.stats_btn, self.export_btn, self.tech_btn):
+            self._head.show(w, shown)
+        if not shown:
+            for w in (self.bar_row, self.frames_pane, self.records_box, self.tm_row,
+                      self.stats_box):
+                w.pack_forget()
+            return
+        after = self.tm_row if self.tm_row.winfo_manager() else self._anchor
+        if self.stats_open:
+            self.stats_box.pack(fill="x", padx=10, pady=(2, 4), after=after)
+            after = self.stats_box
+        self.bar_row.pack(fill="x", padx=10, pady=(4, 2), after=after)
+
     # -- the time machine -------------------------------------------------------------------------
     def _fill_time_machine(self):
         """The commits to choose from: 'commit 3 of 7 (frames 1-120)'. Hidden for a database
@@ -676,10 +707,11 @@ class WalTab(ttk.Frame):
             for k, e in enumerate(ends, 1)]
         self.tm_combo.configure(values=self._tm_values)
         self.tm_var.set(self._tm_values[-2] if n > 1 else self._tm_values[0])
-        if self.tm_note is not None:
-            self.tm_note.configure(text="(starts one commit back: commit %d of %d is the "
-                                        "current state the tabs show)" % (n, n) if n > 1 else "")
-        self.tm_row.pack(fill="x", padx=10, pady=(4, 0), after=self.summary)
+        self._tm_tip.text = (
+            "The commit to see the database as of. It starts one commit back: commit %d of "
+            "%d is the current state the other tabs show." % (n, n) if n > 1 else
+            "The WAL has one commit: the current state the other tabs show.")
+        self.tm_row.pack(fill="x", padx=10, pady=(4, 0), after=self._anchor)
 
     def open_as_of(self, commit_no=None):
         """Open the active database as of a commit, beside it in the case."""
@@ -719,11 +751,11 @@ class WalTab(ttk.Frame):
     def _toggle_stats(self):
         self.stats_open = not self.stats_open
         if self.stats_open:
-            self.stats_box.pack(fill="x", padx=10, pady=(2, 4), after=self.stats_btn)
+            self.stats_box.pack(fill="x", padx=10, pady=(2, 4), before=self.bar_row)
         else:
             self.stats_box.pack_forget()
-        self.stats_btn.configure(text=("▼" if self.stats_open else "▶") +
-                                 " Per-table statistics")
+        self.stats_btn.configure(text="Per-table statistics " +
+                                 ("▾" if self.stats_open else "▸"))
 
     def _fill_stats(self):
         for w in self.stats_box.winfo_children():
@@ -832,13 +864,18 @@ class WalTab(ttk.Frame):
             self._bar_after = None
         if stop:
             self.rec_bar.configure(value=0)
+            self._rec_rbar.show(self.rec_bar, False)
             return
+        self._rec_rbar.show(self.rec_bar, True)
         done, total = getattr(self, "_bar_progress", (0, 1))
         self.rec_bar.configure(maximum=total, value=done)
         self._bar_after = self.after(200, self._poll_bar)
 
     def destroy(self):
-        self._poll_bar(stop=True)
+        try:
+            self._poll_bar(stop=True)
+        except tk.TclError:             # the bar's row is already going
+            pass
         ttk.Frame.destroy(self)
 
     def _show_records(self, stopped=False):

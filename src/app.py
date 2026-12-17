@@ -43,7 +43,7 @@ from widgets import (ElideLabel, FlowFrame, SearchBox, TextFind, ToolTip, TreeFi
 from dialogs import HelpDialog, ScopeDlg, BlobViewer, RowWin, TextWindow, ValuesWindow
 from search_results import ResultGrouper, is_wal, match_label, source_kind
 from search_results import SOURCE_FILTER, source_word  # noqa: E402
-from forensics_tab import ForensicsTab, RecordWindow
+from forensics_tab import ForensicsTab, RecordWindow, stop_text
 from timeline_tab import TimelineTab
 from query_tab import QueryTab
 from date_columns import BrowseDates
@@ -58,7 +58,7 @@ from engine.evidence import is_network_path
 from engine.export import mtime_utc as mtime_text, utc_text
 from engine.search import check_term
 from grid import DataGrid, Runner, grid_search, show_filter_help, warm_fallback_fonts
-from jobs import (Job, ask_path, blob_export_done, evidence_records, export_options,
+from jobs import (Job, ask_path, ask_recover_first, blob_export_done, evidence_records, export_options,
                   export_protected, export_rows, multi_table_options, write_export_manifest)
 from browse_sources import ListSource, TableSource
 from tagging import Tagging
@@ -893,6 +893,9 @@ class App(tk.Tk):
                 crumb.pack(fill="x", padx=M, pady=(S, 0), before=kids[0])
             else:
                 crumb.pack(fill="x", padx=M, pady=(S, 0))
+            share = getattr(frame, "share_crumb_line", None)
+            if share is not None:
+                share(crumb)            # the tab's own line beside it: one line less
             self._crumbs.append(crumb)
 
     # ── The Case navigator's actions ─────────────────────────────────
@@ -1097,7 +1100,7 @@ class App(tk.Tk):
             gap=S)
         self._mode_combo.bind("<<ComboboxSelected>>", lambda e: self._on_mode_change())
         self._search_btn = top.add(ttk.Button(top, text="Search", style="Primary.TButton",
-                                              command=self._do_search), gap=S)
+                                              command=self._search_clicked), gap=S)
         self._stop_btn = top.add(ttk.Button(top, text="Stop", command=self._stop_search),
                                  visible=False)
 
@@ -1173,6 +1176,10 @@ class App(tk.Tk):
         self._search_status = StatusLine(sf)
         self._search_status.set("Type text above and press Search \u2014 every table in scope is scanned.")
         self._search_status.pack(fill="x", padx=M, pady=(XS, XS))
+        # 'Recovered records' was ticked and a database's recovery stopped at its limit: said
+        # in view (the status line is one line, cut when long), shown only then
+        self._search_recover_note = wrap_to_width(ttk.Label(sf, text="",
+                                                            style="Warning.TLabel"))
 
         # Filters of the results (paging is under the results)
         self._sr_page = 0
@@ -1307,10 +1314,46 @@ class App(tk.Tk):
         except tk.TclError:
             pass
 
-    def _do_search(self):
+    def _search_clicked(self):
+        """Search pressed (or Enter): when 'Recovered records' is ticked and a database's
+        deleted records are not recovered yet (or only partly), ask first - a search never
+        starts a recovery of minutes without having said so."""
+        full = False
+        if self._search_var.get() and self.db.ok and self._search_free_var.get():
+            from engine import limits
+            members = [m for m in self._search_members() if m.db.ok]
+            covs = [(m, m.db.recovered_coverage()) for m in members]
+            new = [m for m, c in covs if c is None]
+            part = [m for m, c in covs if c is not None and c[1] and
+                    not getattr(m.db, "_asked_partial", False)]
+            ask = new or part
+            if ask:
+                names = ", ".join(m.name for m in ask[:3]) + (
+                    " and %d more" % (len(ask) - 3) if len(ask) > 3 else "")
+                if new:
+                    what = "The deleted records of %s are not recovered yet." % names
+                else:
+                    what = "The deleted records of %s are recovered only partly (%s " \
+                           "records): the recovery stopped at its time limit." % (
+                               names, format(sum(m.db.recovered_coverage()[0] for m in part),
+                                             ","))
+                mins = max(1, int(round(limits.get("search_recover_seconds") / 60.0)))
+                choice = ask_recover_first(self, what, mins, partial=not new)
+                if choice is None:
+                    return
+                for m in part:
+                    m.db._asked_partial = True
+                if choice == "live":
+                    self._search_free_var.set(False)
+                full = choice == "full"
+        self._do_search(recover_full=full)
+
+    def _do_search(self, recover_full=False):
         term = self._search_var.get()
         if not term or not self.db.ok:
             return
+        for m in self._search_members():
+            m.db.search_recover_full = bool(recover_full)
         try:
             check_term(term, search_mode_key(self._search_mode_var.get()))
         except ValueError as e:        # a malformed hex pattern or regular expression
@@ -1445,7 +1488,38 @@ class App(tk.Tk):
         self._search_opts.show(self._search_free_cb, has_db)
         if not has_db:
             self._search_free_var.set(False)
+        self._refresh_recover_label()
         self._update_scope_chip()
+
+    def _refresh_recover_label(self):
+        """The 'Recovered records' box says what ticking it means now: how many records are
+        recovered already, or that the search recovers the deleted records first (and for
+        how long at most) - a search never recovers without having said so."""
+        cb = getattr(self, "_search_free_cb", None)
+        if cb is None:
+            return
+        from engine import limits
+        members = [m for m in self._search_members() if m.db.ok]
+        covs = [m.db.recovered_coverage() for m in members]
+        done = [c for c in covs if c is not None]
+        todo = len(covs) - len(done)
+        mins = max(1, int(round(limits.get("search_recover_seconds") / 60.0)))
+        if not members:
+            text = "Recovered records"
+        elif not todo:
+            n = sum(c[0] for c in done)
+            text = "Recovered records (%s%s)" % (
+                format(n, ","), ", partly recovered" if any(c[1] for c in done) else "")
+        elif len(members) == 1:
+            text = "Recovered records (not recovered yet: the search does it first, up to " \
+                   "%d min)" % mins
+        else:
+            text = "Recovered records (%d of %d databases not recovered yet: the search " \
+                   "does it first, up to %d min each)" % (todo, len(members), mins)
+        try:
+            cb.configure(text=text)
+        except tk.TclError:
+            pass
 
     def _update_scope_chip(self):
         """The table scope button says what it covers: 'All tables ▾', or '12 of 19 tables ▾'
@@ -1523,6 +1597,7 @@ class App(tk.Tk):
         last = [0.0]
         wal_hits = OrderedDict((m.uid, []) for m, _t in work)
         partial = self._search_partial_recovery = []    # (uid, why the recovery stopped)
+        self._show_recover_note("")
 
         def tick():
             now = time.time()
@@ -1655,6 +1730,13 @@ class App(tk.Tk):
         text = (f"Found {len(self._search_results):,} matches in {len(self._sr_grouper.groups):,} rows"
                 f"… ({done:,}/{total:,} tables, {elapsed:.1f}s)")
         details = []
+        if not self.case.multi:
+            # one database: what it is doing after its tables (the WAL's versions, the
+            # recovery of its deleted records - minutes on a big file) is said here
+            for m, _t in getattr(self, "_search_work", []):
+                p = getattr(self, "_search_db_progress", {}).get(m.uid)
+                if p is not None and p[2] not in ("tables", "waiting", "done"):
+                    text += " · now " + self._search_stage_text(m, p[2])
         if self.case.multi:
             # each database's progress: tables searched, then WAL / freed pages, done
             prog = getattr(self, "_search_db_progress", {})
@@ -1668,7 +1750,7 @@ class App(tk.Tk):
                 elif p[2] in ("tables", "waiting"):
                     details.append("%s: %d/%d tables" % (m.name, p[0], p[1]))
                 else:
-                    details.append("%s: %s" % (m.name, p[2]))
+                    details.append("%s: %s" % (m.name, self._search_stage_text(m, p[2])))
             if finished:
                 text += " · %d of %d databases done" % (len(finished), len(prog))
                 details.append("%d done: %s" % (len(finished), ", ".join(finished)))
@@ -1733,11 +1815,21 @@ class App(tk.Tk):
         if removed:                     # databases removed from the case since the search
             details.append("The results of %s were removed with %s" % (
                 ", ".join(removed), "it" if len(removed) == 1 else "them"))
-        capped = " ".join(t for t in (self._search_capped_text(), self._search_partial_text()) if t)
+        capped = self._search_capped_text()
         if capped:
             text += " · stopped at Max rows/table in %s" % plural(
                 len(getattr(self, "_search_capped", [])), "place")
             details.append(capped)
+        # how much of the deleted records the search covered: never left to be guessed
+        # from 'no matches'
+        covered = self._search_recovered_text()
+        if covered:
+            text += " · " + covered
+        part = self._search_partial_text()
+        self._show_recover_note(part)
+        self._refresh_recover_label()
+        if part:
+            details.append(part)
         skipped = self._search_skipped_text()
         if skipped:
             text += " · " + skipped[0]
@@ -1787,18 +1879,72 @@ class App(tk.Tk):
             self._search_tree.column("Column", width=col_px)
         self._filter_search_results()
 
+    def _search_stage_text(self, m, what):
+        """What a running search does with a database after its tables, in words: the
+        recovery of its deleted records with the step it is at and the limit it stops at."""
+        if not str(what).startswith("recovering records"):
+            return str(what)
+        from engine import limits
+        text = "recovering deleted records"
+        try:
+            fx = m.db.session.__dict__.get("_forensics")
+            stage = fx.stage if fx is not None else None
+        except Exception:               # noqa: BLE001 - the step is not said then
+            stage = None
+        if stage is not None and stage[0]:
+            text += " - %s" % stage[0]
+            if stage[2]:
+                text += ": %s of %s" % (format(stage[1] or 0, ","), format(stage[2], ","))
+        return text + " (the search stops recovering after %s s, limit " \
+            "search_recover_seconds)" % format(limits.get("search_recover_seconds"), ",")
+
     def _search_partial_text(self):
-        """Which databases' recovery of deleted records stopped at the limit ('' when none):
-        the search covered what was recovered by then."""
+        """Which databases' recovery of deleted records stopped at a limit ('' when none): the
+        search covered only what was recovered by then, and says how to cover the rest."""
         partial = getattr(self, "_search_partial_recovery", [])
         if not partial:
             return ""
         from engine import limits
-        names = [self.member_label(self.case.find(uid)) for uid, _why in partial]
-        return ("Recovered records of %s: the recovery stopped at %s s (limit "
-                "search_recover_seconds), so only the records found by then were searched; "
-                "the Forensics tab recovers without this limit, and a later search uses what "
-                "it found." % (", ".join(names), format(limits.get("search_recover_seconds"), ",")))
+        bits, by_search = [], False
+        for uid, why in partial:
+            m = self.case.find(uid)
+            cov = m.db.recovered_coverage() if m is not None and m.db.ok else None
+            n, origin = (cov[0], cov[2]) if cov is not None else (None, "search")
+            by_search = by_search or origin != "forensics"
+            bits.append("%s (%s%s)" % (
+                self.member_label(m), stop_text(why),
+                ", %s records found by then" % format(n, ",") if n is not None else ""))
+        limit = " The search's own recovery stops at %s s (limit search_recover_seconds)." % \
+            format(limits.get("search_recover_seconds"), ",") if by_search else ""
+        return ("Recovered records were searched only partly - deleted matches may be "
+                "missing: the recovery of %s stopped early.%s Forensics › Recovered Records "
+                "recovers with the time limit chosen there (or none); a later search uses "
+                "what it found." % ("; ".join(bits), limit))
+
+    def _search_recovered_text(self):
+        """'5,844 recovered records searched' (', only part of them' when a recovery stopped
+        early) for a search with Recovered records ticked; '' otherwise."""
+        _wal, freelist = getattr(self, "_search_places", (True, True))
+        if not freelist:
+            return ""
+        total, known = 0, False
+        for m, _t in getattr(self, "_search_work", []):
+            cov = m.db.recovered_coverage() if m.db.ok else None
+            if cov is not None:
+                total, known = total + cov[0], True
+        if not known:
+            return ""
+        return "%s recovered record%s searched%s" % (
+            format(total, ","), "" if total == 1 else "s",
+            " (only part: see below)" if getattr(self, "_search_partial_recovery", []) else "")
+
+    def _show_recover_note(self, text):
+        note = self._search_recover_note
+        note.configure(text=text)
+        if text and not note.winfo_manager():
+            note.pack(fill="x", padx=M, pady=(0, XS), after=self._search_status)
+        elif not text and note.winfo_manager():
+            note.pack_forget()
 
     def _search_capped_text(self):
         """Which tables stopped at 'Max rows/table' ('' when none did). The limit is the
@@ -3109,10 +3255,12 @@ class App(tk.Tk):
         gets its own manifest next to its CSV."""
         if not self.db.ok:
             return
+        from engine import export as ex
         session = self.db.session
         tables = session.tables()
         if not tables:
-            self.status("No tables to export.")
+            messagebox.showinfo("Export tables", "This database has no tables to export.",
+                                parent=self)
             return
         # the quick estimate (max rowid; an exact count already made is used): a COUNT(*) of
         # every table here would freeze the window on a big database
@@ -3179,23 +3327,30 @@ class App(tk.Tk):
             return written
 
         def done(result, error, cancelled):
+            # one message for the whole export, as every other export ends: what was
+            # written where (each table's file and rows), its manifests, and whether it is
+            # complete
             if error is not None:
-                self.status("Export failed: %s" % error)
+                messagebox.showerror("Export tables", "Not exported: %s" % error, parent=self)
                 return
-            if result is None:
+            if not result:
+                messagebox.showinfo("Export tables", "Stopped before anything was written.",
+                                    parent=self)
                 return
-            if cancelled:
-                # Stop was pressed: the tables finished so far are complete, but the
-                # export as a whole is not. Say so instead of reporting success.
-                self.status("STOPPED: exported %d of %d table(s) to %s" %
-                            (len(result), len(picked), folder))
-                self.activity("export_tables", tables=[t for t, _r in result], folder=folder,
-                              delimiter=delim, encoding=enc, complete=False)
-                return
-            names = ", ".join("%s.csv" % safe_filename(t) for t, _r in result)
-            self.status("Exported %d table(s) to %s: %s" % (len(result), folder, names))
+            lines = ["%s  -  %s%s" % (os.path.basename(rr.path), plural(rr.rows, "row"),
+                                      "" if rr.complete else " (INCOMPLETE)")
+                     for _t, rr in result]
+            whole = not cancelled and all(rr.complete for _t, rr in result)
+            text = "%s of %d written to:\n%s\n\n%s\n\nEach file has its manifest " \
+                   "(provenance, SHA-256) beside it." % (
+                       plural(len(result), "table"), len(picked), folder, "\n".join(lines))
+            if not whole:
+                text = "STOPPED before the end: the files written so far are kept, an " \
+                       "unfinished one is marked incomplete in its manifest.\n\n" + text
+            (messagebox.showinfo if whole else messagebox.showwarning)(
+                "Export tables", text, parent=self)
             self.activity("export_tables", tables=[t for t, _r in result], folder=folder,
-                          delimiter=delim, encoding=enc)
+                          delimiter=delim, encoding=enc, complete=whole)
 
         Job(self, "Export tables", work, done, unit="rows",
             members=[self.case.active],
@@ -3518,7 +3673,7 @@ class App(tk.Tk):
         for w in (self._search_entry, self._mode_combo, self._search_tree, self._search_btn,
                   self._stop_btn):
             w.bind("<Escape>", lambda e: self._stop_search(), add="+")
-        self._search_entry.bind("<Return>", lambda e: self._do_search())
+        self._search_entry.bind("<Return>", lambda e: self._search_clicked())
         self.bind("<Control-e>", lambda e: self._focus_sql_editor())
 
     def _setup_tooltips(self):
@@ -3540,8 +3695,14 @@ class App(tk.Tk):
         ToolTip(self._search_free_cb, "Also search the deleted and older records the file still "
                                       "holds (freeblocks,\nunallocated space, freed and "
                                       "unreferenced pages, the rollback journal), as "
-                                      "Forensics recovers them;\n"
-                                      "recovered first when not done yet. Without it Search "
+                                      "Forensics recovers them.\n"
+                                      "When the database is not recovered yet the search "
+                                      "recovers it first - the box says so, and how long at "
+                                      "most (limit search_recover_seconds); on a big file "
+                                      "that covers only part,\nand the result says how "
+                                      "much. Forensics › Recovered Records recovers with "
+                                      "the time limit chosen there (or none);\na search "
+                                      "then uses what it found. Without this box Search "
                                       "covers the live rows only.")
         ToolTip(self._search_wal_cb,
                 "Also search every row version kept in the WAL (Write-Ahead Log) file:\n"
@@ -4067,8 +4228,8 @@ class App(tk.Tk):
             self._stop_search()
             search_stopped = True
             running += [th] + list(getattr(self, "_search_threads", ()))
-        if self._overview.busy():       # looking for dates, database after database
-            self._overview.stop_dates()
+        if self._overview.busy():       # looking for dates / recovering, one by one
+            self._overview.stop_workers()
             running += self._overview.worker_threads()
         if self._timeline.reads(member):
             self._timeline.stop()
@@ -4762,8 +4923,8 @@ class App(tk.Tk):
         self.relations.stop()           # related rows, relation maps and value checks
         self.datamap.stop()             # Copy with related, the Database Map
         overview = getattr(self, "_overview", None)
-        if overview is not None and overview.busy():  # looking for dates, database after database
-            overview.stop_dates()
+        if overview is not None and overview.busy():  # dates / recovery, one by one
+            overview.stop_workers()
         self._timeline.stop()
         lookups = getattr(self, "_browse_lookups", None)
         if lookups is not None:

@@ -338,6 +338,64 @@ class MultiTableExportDialog(tk.Toplevel):
         self.destroy()
 
 
+class RecoverFirstDialog(tk.Toplevel):
+    """Asked before a search with 'Recovered records' recovers a database's deleted records
+    itself: result 'full' (recover completely, then search), 'limit' (recover up to the
+    search's time limit, then search), 'live' (search the live rows only) or None (no
+    search). Each button says what it does."""
+
+    def __init__(self, parent, what, minutes, partial=False):
+        tk.Toplevel.__init__(self, parent)
+        self.title("Recovered records")
+        self.configure(bg=C["bg"])
+        self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+        ttk.Label(body, text=what, style="B.TLabel", wraplength=460,
+                  justify="left").pack(anchor="w")
+        ttk.Label(body, wraplength=460, justify="left", style="M.TLabel", text=(
+            "Searching the deleted records means recovering them from the file first. On a "
+            "big database that takes minutes or more; nothing is written to the "
+            "evidence.")).pack(anchor="w", pady=(4, 10))
+        choices = (
+            ("full", "Recover completely, then search",
+             "No time limit: every page of the file is read. Stop keeps what was found."),
+            ("limit", "Use what was recovered, then search" if partial else
+             "Recover up to %d min, then search" % minutes,
+             "The records found until the recovery stopped at its limit are searched; the "
+             "result says that it is only part." if partial else
+             "Searches what is found by then and says how much of the file was covered."),
+            ("live", "Search live rows only", "The deleted records are left out; the result "
+                                              "says so."))
+        for i, (key, text, hint) in enumerate(choices):
+            b = ttk.Button(body, text=text, style="P.TButton" if i == 0 else "TButton",
+                           command=lambda k=key: self._choose(k))
+            b.pack(fill="x", pady=(6 if i else 0, 0))
+            ttk.Label(body, text=hint, style="M.TLabel", wraplength=460,
+                      justify="left").pack(anchor="w")
+            if i == 0:
+                b.focus_set()
+        ttk.Button(body, text="Cancel", command=self.destroy).pack(anchor="e", pady=(12, 0))
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _choose(self, key):
+        self.result = key
+        self.destroy()
+
+
+def ask_recover_first(parent, what, minutes, partial=False):
+    """Show the RecoverFirstDialog and wait: 'full', 'limit', 'live' or None."""
+    dlg = RecoverFirstDialog(parent, what, minutes, partial)
+    try:
+        dlg.grab_set()
+    except tk.TclError:
+        pass
+    parent.wait_window(dlg)
+    return dlg.result
+
+
 def multi_table_options(parent, tables):
     """Show the MultiTableExportDialog and wait: its result (or None)."""
     dlg = MultiTableExportDialog(parent, tables)

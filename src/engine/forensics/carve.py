@@ -97,7 +97,7 @@ class _Site(object):
 
 class _Cand(object):
     __slots__ = ("tpl", "cell", "row", "rowid", "atypical", "notes", "flags", "chain",
-                 "complete", "score", "uncertain", "conf")
+                 "complete", "score", "uncertain", "conf", "live_rowid", "changed")
 
     def clone(self, cell):
         c = _Cand()
@@ -160,6 +160,7 @@ class Carver(object):
     def run(self):
         t0 = time.time()
         fx = self.fx
+        self.stats["file_pages"] = fx.main.file_pages   # of how many: said when cut short
         units = [("main", n) for n in range(1, fx.main.file_pages + 1)]
         wal = fx.session.wal
         if wal is not None:
@@ -854,6 +855,7 @@ class Carver(object):
                 continue
             c = _Cand()
             c.tpl, c.cell, c.chain, c.complete, c.conf = tpl, cell, chain, complete, LOW
+            c.live_rowid = c.changed = None
             c.atypical = atypical + more
             c.notes = list(notes) + ([why] if why else [])
             c.flags = set(("truncated",)) if truncated else set()
@@ -912,6 +914,7 @@ class Carver(object):
             return None
         c = _Cand()
         c.tpl, c.cell, c.chain, c.complete, c.conf = None, cell, chain, complete, LOW
+        c.live_rowid = c.changed = None
         c.atypical, c.uncertain = 0, []
         c.notes = ["no table's schema fits"] + ([why] if why else [])
         c.flags = set(("truncated",)) if truncated else set()
@@ -1058,6 +1061,7 @@ class Carver(object):
                 return cell.end
             if live == "prior_version":
                 cand.flags.add("prior_version")
+                cand.live_rowid = cand.rowid
                 cand.notes.append("its key is live with other values: an older version")
             elif live is None and cand.rowid is None and cand.tpl.kind != "master":
                 # the rowid was overwritten (freeblock header): one live row agreeing in every
@@ -1069,6 +1073,7 @@ class Carver(object):
                     # no single near row (or a table too large to index): its UNIQUE key is
                     # live, so it is that row with other values - an older version of it
                     cand.flags.add("prior_version")
+                    cand.live_rowid = by[0]
                     cand.notes.append("rowid lost; its unique key (%s) is live as rowid %d "
                                       "with other values: an older version of it"
                                       % (", ".join(by[1]), by[0]))
@@ -1079,6 +1084,7 @@ class Carver(object):
                     if alias is not None and alias < len(cand.row):
                         cand.row[alias] = rid
                     cand.flags.update(("prior_version", "rowid_inferred"))
+                    cand.live_rowid = rid
                     cand.notes.append("rowid lost; inferred as %d: the only live row with the "
                                       "same values in every column but %s (an older version "
                                       "of it)" % (rid, col))
@@ -1097,14 +1103,47 @@ class Carver(object):
                     by = self.fx.live.replaced_by(cand.tpl, cand.rowid, cand.row)
                     if by is not None:
                         cand.flags.add("prior_version")
+                        cand.live_rowid = by[0]
                         cand.notes.append("its unique key (%s) is live as rowid %d with other "
                                           "values: an older version, replaced"
                                           % (", ".join(by[1]), by[0]))
+        if "prior_version" in cand.flags:
+            self._compare_with_live(cand)
         self._confidence(cand, site)
         if key is not None:
             self._seen_cells[key] = cand
         self._emit(cand, source, site)
         return cell.end
+
+    def _compare_with_live(self, cand):
+        """An older version: the columns whose value differs from the live row's (changed).
+        When that live row was found through its UNIQUE key under another rowid and nothing
+        but the rowid differs, the row was saved again with the same values - its values are
+        all live ('inserted again'), not an older version. (A table over live_hash_rows keeps
+        no row set to tell that earlier.)"""
+        tpl = cand.tpl
+        if tpl is None or cand.live_rowid is None:
+            return
+        try:
+            live = self.fx.live.live_row(tpl, cand.live_rowid)
+        except Exception:               # noqa: BLE001 - not compared: no claim
+            live = None
+        if live is None:
+            return
+        names = tpl.columns
+        diff = [i for i, v in enumerate(cand.row)
+                if i < len(live) and i < len(names) and value_key(v) != value_key(live[i])]
+        alias = tpl.info.rowid_alias
+        if cand.live_rowid != cand.rowid and all(i == alias for i in diff) and \
+                "rowid_inferred" not in cand.flags:
+            cand.flags.discard("prior_version")
+            cand.flags.add("content_live")
+            cand.notes = [n for n in cand.notes if "an older version" not in n]
+            cand.notes.append("the same values are live as rowid %s (deleted and inserted "
+                              "again, or a duplicate row)" % cand.live_rowid)
+            cand.live_rowid = None
+            return
+        cand.changed = tuple(names[i] for i in diff)
 
     @staticmethod
     def _confidence(cand, site):
@@ -1160,7 +1199,9 @@ class Carver(object):
         columns = tpl.columns if tpl is not None else ["col%d" % i for i in range(len(cand.row))]
         rec = Record(tpl.name if tpl is not None else None, columns, cand.row,
                      site.prov(source, cand.cell, cand.chain), cand.conf, cand.notes,
-                     cand.rowid, flags=cand.flags)
+                     cand.rowid, flags=cand.flags,
+                     live_rowid=cand.live_rowid if "prior_version" in cand.flags else None,
+                     changed=cand.changed if "prior_version" in cand.flags else None)
         also = [n for note in cand.notes if note.startswith("also fits: ")
                 for n in note[len("also fits: "):].split(", ")]
         if also:

@@ -123,12 +123,17 @@ class Record(object):
     copies: Provenance of further locations holding the identical record.
     index: for an index entry (flag 'index_entry'), the index's name; table is then the
       indexed table and columns are the indexed columns followed by 'rowid'. None otherwise.
+    live_rowid: for an older version ('prior_version'), the rowid of the live row it is an
+      older version of - its own rowid, or the live row holding its UNIQUE key (a row
+      replaced through that key gets a new rowid). None otherwise.
+    changed: for an older version, the names of the columns whose value differs from that
+      live row's (declared order); None when it was not compared (or not an older version).
     """
     __slots__ = ("table", "candidates", "columns", "values", "rowid", "prov", "confidence",
-                 "reasons", "flags", "copies", "index", "_id")
+                 "reasons", "flags", "copies", "index", "live_rowid", "changed", "_id")
 
     def __init__(self, table, columns, values, prov, confidence=LOW, reasons=(), rowid=None,
-                 candidates=(), flags=(), index=None):
+                 candidates=(), flags=(), index=None, live_rowid=None, changed=None):
         self.table, self.columns, self.values = table, list(columns), list(values)
         self.prov, self.confidence, self.rowid = prov, confidence, rowid
         self.reasons = list(reasons)
@@ -136,6 +141,8 @@ class Record(object):
         self.flags = set(flags)
         self.copies = []
         self.index = index
+        self.live_rowid = live_rowid
+        self.changed = changed
         self._id = None
 
     @property

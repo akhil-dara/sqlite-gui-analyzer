@@ -304,6 +304,9 @@ class ReplacedRowTest(ForensicsTestBase):
         self.assertTrue(any("unique key (key) is live as rowid 201" in n
                             for n in old[0].reasons), old[0].reasons)
         self.assertEqual(record_state(old[0]), "older version")
+        # the live row it is an older version of: the one with its unique key, not its rowid
+        self.assertEqual(old[0].live_rowid, 201)
+        self.assertEqual(s.forensics.live.row_of("meta", 201), ["key 007", "new value"])
 
 
 class CappedUniqueSeekTest(ForensicsTestBase):
@@ -459,3 +462,87 @@ class EvidenceSafetyTest(ForensicsTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveRowOfTest(ForensicsTestBase):
+    """live.row_of(table, rowid): the live row an older version is compared with."""
+
+    def test_the_live_row_of_an_older_version(self):
+        s = self.open(ff.wal_history(self.tmp))
+        res = s.forensics.carve()
+        older = [r for r in self.of(res, "acct") if r.rowid == 5]
+        self.assertTrue(older)
+        live = s.forensics.live.row_of("acct", 5)
+        self.assertEqual(tuple(live), (5, "owner 5", "open", 777))
+        for r in older:
+            self.assertNotEqual(list(r.values), list(live))
+            self.assertEqual(r.live_rowid, 5)           # its own rowid is live
+        deleted = [r for r in self.of(res, "acct") if r.rowid == 7]
+        self.assertTrue(deleted)
+        self.assertIsNone(deleted[0].live_rowid)
+
+    def test_no_live_row_for_a_deleted_rowid_or_an_unknown_table(self):
+        s = self.open(ff.wal_history(self.tmp))
+        self.assertIsNone(s.forensics.live.row_of("acct", 7))       # deleted
+        self.assertIsNone(s.forensics.live.row_of("no_such_table", 1))
+        self.assertIsNone(s.forensics.live.row_of("acct", None))
+
+
+class ChangedColumnsTest(ForensicsTestBase):
+    """An older version names the columns that differ from the live row; a row saved again
+    with the same values under a new rowid is 'inserted again' (its values are all live), also
+    in a table too large to keep its rows in memory (over live_hash_rows), where only the
+    UNIQUE key finds the live row."""
+
+    def make(self, new_body):
+        import sqlite3
+        path = os.path.join(self.tmp, "resaved_%d.db" % len(new_body))
+        con = sqlite3.connect(path)
+        con.execute("PRAGMA secure_delete=OFF")
+        con.execute("CREATE TABLE msg (_id INTEGER PRIMARY KEY, chat INTEGER, key TEXT, "
+                    "body TEXT, UNIQUE (chat, key))")
+        for i in range(1, 401):
+            con.execute("INSERT INTO msg VALUES (?, ?, ?, ?)",
+                        (i, i % 5, "K%05d" % i, "text of message %d " % i + "x" * 40))
+        con.commit()
+        # the app saves message 7 again: the old row is deleted, a new one gets rowid 401
+        con.execute("INSERT OR REPLACE INTO msg (chat, key, body) VALUES (?, ?, ?)",
+                    (7 % 5, "K00007", new_body))
+        con.commit()
+        con.close()
+        return path
+
+    def old_row(self, s):
+        recs = [r for r in self.of(s.forensics.carve(index_entries=False), "msg")
+                if r.values[2] == "K00007"]
+        self.assertEqual(len(recs), 1, [(r.values, sorted(r.flags)) for r in recs])
+        return recs[0]
+
+    def test_saved_again_with_the_same_values_is_inserted_again_in_a_big_table(self):
+        from engine import limits
+        self.addCleanup(limits.reset)
+        limits.load({"limits": {"live_hash_rows": 10}})         # msg is over it
+        s = self.open(self.make("text of message 7 " + "x" * 40))
+        r = self.old_row(s)
+        self.assertNotIn("prior_version", r.flags, r.reasons)
+        self.assertIn("content_live", r.flags)
+        self.assertTrue(any("live as rowid 401" in n for n in r.reasons), r.reasons)
+
+    def test_saved_again_with_another_value_names_the_columns_that_differ(self):
+        from engine import limits
+        self.addCleanup(limits.reset)
+        limits.load({"limits": {"live_hash_rows": 10}})
+        s = self.open(self.make("edited"))
+        r = self.old_row(s)
+        self.assertIn("prior_version", r.flags)
+        self.assertEqual(r.live_rowid, 401)
+        self.assertEqual(tuple(r.changed), ("_id", "body"))
+
+    def test_an_updated_row_names_its_changed_columns(self):
+        s = self.open(ff.wal_history(self.tmp))
+        older = [r for r in self.of(s.forensics.carve(), "acct") if r.rowid == 5]
+        self.assertTrue(older)
+        got = set(tuple(r.changed) for r in older)
+        self.assertEqual(got, {("balance",), ("status", "balance")})
+        deleted = [r for r in self.of(s.forensics.carve(), "acct") if r.rowid == 7]
+        self.assertIsNone(deleted[0].changed)

@@ -198,10 +198,13 @@ timeline: every result says which database it is from.
   them by name, size, rows, hits or last use. Click a table to browse it; select several
   databases to use them as the scope; right-click for Make active, Open in Browse, Pin, Show
   in folder, Copy path, Hash details…, Remove from case.
-- **The Overview tab**, the landing page of a case: cards for the dates found, the biggest
-  tables, the links between the databases and the warnings, and a sortable, filterable table of
-  every database (app, size, tables, rows, WAL, SHA-256, date range, links in and out), filled in
-  the background database after database.
+- **The Overview tab**, the landing page of a case: cards for the dates found, the deleted
+  records recovered (with **Recover the other N**: every database not recovered yet, one after
+  the other in the background), the biggest tables, the links between the databases and the
+  warnings, and a sortable, filterable table of every database (rows, tables, records
+  recovered, WAL, date range, triggers, links in and out, size, path, SHA-256; the app or
+  folder when they come from more than one), filled in the background database after
+  database.
 - **The active database**: Browse, WAL, SQL and Forensics work on one database and say which in a
   breadcrumb bar ("● accounts_db ▾ › account ▾"); its dropdown, the navigator (double-click) or
   the command palette (Ctrl+K) make another active. Tabs keep plain names.
@@ -565,6 +568,11 @@ Dedicated tab for analyzing SQLite Write-Ahead Log (WAL) files at the binary lev
   inserted again (deleted, and the same values are live under another rowid, which the
   record names), or deleted. A record says what an index entry proves, and when the
   database's own triggers delete or log rows of its table
+- **An older version beside the live row**: the record panel names the columns that differ
+  from the row the table has now (same rowid, or the live row holding its unique key) and
+  shows the live values beside the recovered ones, the changed lines marked
+- **Kept for the session**: what a database's recovery found is shown again at once when it
+  is made active again, not recovered again
 - **Missing row numbers** (right-click a table): the rowids a table no longer has -- gaps, and
   with AUTOINCREMENT the numbers after the last row up to `sqlite_sequence` -- deleted rows
   even when nothing of them can be recovered, cross-checked with the recovered records

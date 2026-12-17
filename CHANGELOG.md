@@ -3,6 +3,63 @@
 Notable changes in each release. The section of a version is also the text of its GitHub
 release.
 
+## 3.1.0
+
+Deleted records in view from the case's first page, older versions shown beside the row the
+table has now, and the busiest tabs fitted to a 1366 × 768 screen.
+
+### Fixed
+- **Recovered records listed under the wrong database.** Making another database active while
+  a recovery ran listed the first database's records as the second's (and said 'Stop was
+  pressed'), and the second was then never recovered. Each Forensics job now has its own stop
+  and its result is dropped when another database is shown.
+- **Browse › Export ▾ › Tables (CSV)… wrote nothing.** The export failed at its first table
+  and its end was never said, so it looked stuck; it now writes every ticked table with its
+  manifest and ends with one message listing the files and rows.
+- **'Older version' for a row whose values are all live.** In a table too large to keep its
+  rows in memory (over `live_hash_rows`, e.g. a message table of millions), a row saved again
+  with the same values under a new row id was called an older version 'with other values'.
+  It is now compared with the live row its unique key finds: when nothing but the row id
+  differs it is 'inserted again' (its values are live), and an older version names the
+  columns that differ.
+- **Search with 'Recovered records' on a big database.** When a database's recovery stopped
+  at its time limit the status said 'stopped at Max rows/table in 0 places' and the reason was
+  only in the details, so no matches read as nothing deleted. A warning under the status now
+  says the deleted records were searched only partly, in which database, how many records
+  were found by then and how to cover the rest; the status says how many recovered records
+  were searched. A recovery that stopped at the limit is kept for the session, so the next
+  search does not spend the same minutes again (and uses Forensics' result when it got
+  further).
+- **A search never recovers without saying so.** Ticking 'Recovered records' made the search
+  recover the deleted records itself, silently: the status showed only 'N/N tables'. The box
+  now says whether the database is recovered already or will be recovered first; pressing
+  Search then asks - recover completely, recover up to the limit, or search the live rows
+  only - and while it recovers the status names the step, its progress and the limit.
+
+### Improved
+- **Deleted records on the Overview.** A Recovered column per database ('not yet' until it
+  ran, '+ (stopped)' when a recovery was cut short) and a Deleted records card leading to
+  Forensics, with **Recover the other N**: the databases not recovered yet, one after the
+  other in the background. A database's records are kept for the session: making it active
+  again shows them at once instead of recovering them again.
+- **An older version beside the live row.** The record panel says which columns differ from
+  the row the table has now (its own rowid, or the live row holding its unique key when it was
+  replaced), shows the live values beside the recovered ones and marks the changed lines.
+- **Less to wade through in Recovered Records.** A **Differs from live** column says for
+  each older version which columns changed; **Hide values still live (N)** hides the rows
+  that were only saved again with the same values and says how many there are; on a narrow
+  window the per-table list steps aside behind a **Tables ▸** button so the records get its
+  width.
+- **A recovery cut short says how much it read.** 'from 12 of 898,837 (0.001%) pages', and
+  when the time limit ended it before half of the file: that most of it was not read, and to
+  choose 'No limit' (on a big database the preparation takes much of the limit).
+- **Short screens.** Forensics and the WAL tab put their own line (what the tab does, the
+  running job, the WAL in numbers, Export) beside the database selector; the recovered
+  records show their values next to the table name; the Overview shows the columns read first
+  (Database, Rows, Tables, Recovered, WAL, Dates, Triggers, Links) and the App / folder column
+  only when the databases come from more than one. Row History fits its three lists and its
+  buttons on a 768-pixel-high screen (the changed rows get the most room).
+
 ## 3.0.0
 
 Deleted-record recovery rebuilt around what examiners need to trust it, a query builder that

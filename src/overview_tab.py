@@ -24,13 +24,15 @@ from tokens import COLOR as K, FONT as F, XS, S, M
 from utils import _int_count, fmtb
 from widgets import SearchBox, ToolTip, wrap_to_width
 
-COLUMNS = (("name", "Database", 170, "w"), ("app", "App / folder", 150, "w"),
-           ("path", "Path", 260, "w"),
-           ("size", "Size", 70, "e"), ("tables", "Tables", 74, "e"),
-           ("triggers", "Triggers", 110, "w"),
-           ("rows", "Rows", 80, "e"), ("wal", "WAL", 90, "w"), ("hash", "SHA-256", 470, "w"),
-           ("dates", "Dates found (sampled)", 190, "w"), ("links_in", "Links in", 58, "e"),
-           ("links_out", "Links out", 64, "e"))
+# what is read first, first (a 1366 screen shows up to the links); the size, the folder, the
+# whole path and the whole hash after them (and in the line's hover card)
+COLUMNS = (("name", "Database", 160, "w"), ("app", "App / folder", 150, "w"),
+           ("rows", "Rows", 80, "e"), ("tables", "Tables", 62, "e"),
+           ("recovered", "Recovered", 92, "e"), ("wal", "WAL", 90, "w"),
+           ("dates", "Dates found (sampled)", 190, "w"), ("triggers", "Triggers", 100, "w"),
+           ("links_in", "Links in", 58, "e"), ("links_out", "Links out", 64, "e"),
+           ("size", "Size", 70, "e"), ("path", "Path", 260, "w"),
+           ("hash", "SHA-256", 470, "w"))
 POLL_MS = 150
 
 
@@ -172,6 +174,102 @@ class DateProfiler(object):
                 case.interrupt(th)
 
 
+class RecoverRest(object):
+    """Recovers the deleted records of databases one after the other on a worker thread (the
+    recovery of Forensics, with its places and time limit); results arrive through poll() on
+    the Tk thread. The active database is left to Forensics; one recovered meanwhile is
+    skipped. Stop keeps what the database being recovered gave until then."""
+
+    def __init__(self, app, on_result, on_done):
+        self.app, self.on_result, self.on_done = app, on_result, on_done
+        self._events = deque()
+        self._thread = None
+        self._stop = [False]
+        self._after = None
+        self.progress = (0, 0)
+        self.current = None             # the member being recovered (set by the worker)
+
+    def busy(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def worker_threads(self):
+        return [self._thread] if self.busy() else []
+
+    def start(self, members, sources, limit, index_entries):
+        self.stop()
+        if not members:
+            self.on_done(False)
+            return
+        flag = self._stop = [False]
+        self.progress = (0, len(members))
+        events = self._events
+        release = getattr(self.app, "_release_worker_connection", None)
+        jobs = [(m, m.db) for m in members]
+        case = self.app.case
+
+        def work():
+            try:
+                for i, (m, db) in enumerate(jobs):
+                    if flag[0]:
+                        break
+                    if m is getattr(case, "active", None) or db.recovered_full() is not None:
+                        events.append(("skip", m, i))
+                        continue
+                    self.current = m
+                    events.append(("start", m, i))
+                    t0 = time.time()
+                    try:
+                        res, err = db.carve_records(None, sources, lambda: flag[0], None, limit,
+                                                    index_entries=index_entries), None
+                    except Exception as e:      # noqa: BLE001 - said on its line
+                        res, err = None, e
+                    self.current = None
+                    events.append(("result", m, (res, time.time() - t0, err)))
+            finally:
+                self.current = None
+                if release is not None:
+                    try:
+                        release()
+                    except Exception:           # noqa: BLE001
+                        pass
+                events.append(("end", None, flag[0]))
+        self._thread = threading.Thread(target=work, name="overview-recover", daemon=True)
+        self._thread.start()
+        self._schedule()
+
+    def _schedule(self):
+        if self._after is None:
+            try:
+                self._after = self.app.after(POLL_MS, self.poll)
+            except tk.TclError:
+                self._after = None
+
+    def poll(self):
+        self._after = None
+        while self._events:
+            kind, m, x = self._events.popleft()
+            if kind in ("start", "skip"):
+                self.progress = (x + (kind == "skip"), self.progress[1])
+                self.on_result(m, None)
+            elif kind == "result":
+                self.progress = (self.progress[0] + 1, self.progress[1])
+                if m in list(self.app.case):
+                    self.on_result(m, x)
+            elif kind == "end":
+                self.on_done(bool(x))
+                return
+        if self.busy() or self._events:
+            self._schedule()
+
+    def stop(self):
+        self._stop[0] = True
+        th = self._thread
+        if th is not None and th.is_alive():
+            case = getattr(self.app, "case", None)
+            if case is not None:
+                case.interrupt(th)
+
+
 class OverviewTab(ttk.Frame):
     """The Overview tab of App (shown for a case of two or more databases)."""
 
@@ -181,6 +279,7 @@ class OverviewTab(ttk.Frame):
         self.sort_col, self.sort_desc = "name", False
         self._rows = {}             # iid -> member
         self.profiler = DateProfiler(app, self._date_result, self._dates_done)
+        self.rest = RecoverRest(app, self._rest_result, self._rest_done)
         self._hash_after = None
         self._build()
         rel = getattr(app, "relations", None)
@@ -201,8 +300,9 @@ class OverviewTab(ttk.Frame):
         self.cards = {}
         self._card_cols = None
         for i, (key, title) in enumerate((("dates", "Date range (sampled)"),
+                                          ("deleted", "Deleted records"),
                                           ("tables", "Biggest tables"),
-                                          ("links", "Links between databases"),
+                                          ("links", "Links"),
                                           ("warn", "Warnings"))):
             card = Card(cards, title)
             value = wrap_to_width(ttk.Label(card.body, text="…", style="Metric.TLabel",
@@ -212,9 +312,9 @@ class OverviewTab(ttk.Frame):
                                           justify="left"))
             sub.pack(anchor="w", fill="x")
             self.cards[key] = (card, value, sub)
-        self._reflow_cards(4)
-        cards.bind("<Configure>", lambda e: self._reflow_cards(4 if e.width >= 760 else 2),
-                   add="+")
+        self._reflow_cards(5)
+        cards.bind("<Configure>", lambda e: self._reflow_cards(
+            5 if e.width >= 880 else 3 if e.width >= 600 else 2), add="+")
         dcard, dvalue, dsub = self.cards["dates"]
         for w in (dcard, dvalue, dsub):
             ToolTip(w, "The big dates: the span most date columns share (the tenth of the "
@@ -222,7 +322,21 @@ class OverviewTab(ttk.Frame):
                        "one birthday or expiry column does not stretch it). 'all': every date "
                        "found in the sampled rows. 'future too': some dates are after today "
                        "(expiries, or a wrong clock).")
-        for key in ("links", "warn"):
+        dcard = self.cards["deleted"]
+        # the databases not recovered yet, recovered one after the other (or Stop)
+        self.rest_btn = ttk.Button(dcard[0].body, text="", style="Small.TButton",
+                                   command=self._rest_click)
+        ToolTip(self.rest_btn, "Recover the deleted records of every database not recovered "
+                               "yet, one after the other in the background - the same "
+                               "recovery as Forensics, with its places and its time limit "
+                               "for each database. Each line's Recovered fills in as it "
+                               "ends; Stop keeps what was found.")
+        for w in dcard:
+            ToolTip(w, "Deleted rows and older versions of rows recovered from the free "
+                       "space, freed pages and the WAL (Forensics › Recovered Records), "
+                       "database by database. Click: Forensics for the active database; the "
+                       "Recovered column says what was found in each.")
+        for key in ("links", "warn", "deleted"):
             card, value, sub = self.cards[key]
             for w in (card, value, sub, card.title):
                 w.configure(cursor="hand2")
@@ -276,14 +390,14 @@ class OverviewTab(ttk.Frame):
                                 command=lambda: self.app._open_folder())
 
     def _reflow_cards(self, cols):
-        """Four cards in a row, or two rows of two in a narrow window."""
+        """Five cards in a row, or rows of three or two in a narrow window."""
         if cols == self._card_cols:
             return
         self._card_cols = cols
         box = self._cards_box
-        for i in range(4):
+        for i in range(5):
             box.columnconfigure(i, weight=0, uniform="")
-        for i, key in enumerate(("dates", "tables", "links", "warn")):
+        for i, key in enumerate(("dates", "deleted", "tables", "links", "warn")):
             card = self.cards[key][0]
             r, c = divmod(i, cols)
             card.grid(row=r, column=c, sticky="nsew", padx=(0 if c == 0 else S, 0),
@@ -303,18 +417,64 @@ class OverviewTab(ttk.Frame):
             self.start_dates()
 
     def reset(self):
-        self.stop_dates()
+        self.stop_workers()
         self.tree.delete(*self.tree.get_children())
         self._rows = {}
 
     def worker_threads(self):
-        return self.profiler.worker_threads()
+        return self.profiler.worker_threads() + self.rest.worker_threads()
 
     def busy(self):
-        return self.profiler.busy()
+        return self.profiler.busy() or self.rest.busy()
 
     def stop_dates(self):
         self.profiler.stop()
+
+    def stop_workers(self):
+        """Stop looking for dates and recovering the rest (the case is changing)."""
+        self.profiler.stop()
+        self.rest.stop()
+
+    def recovering_db(self, db):
+        """True while the Overview recovers this database (Forensics then waits)."""
+        cur = self.rest.current
+        return cur is not None and cur.db is db
+
+    def _rest_todo(self):
+        active = getattr(self.app.case, "active", None)
+        return [m for m in self.members() if m is not active and m.db.ok and
+                not getattr(m.db.session, "encrypted", "") and
+                m.db.recovered_note() is None]
+
+    def _rest_click(self):
+        if self.rest.busy():
+            self.rest.stop()
+            return
+        fx = getattr(self.app, "_forensics", None)
+        if fx is None:
+            return
+        sources, limit, index_entries = fx.recover_settings()
+        self.rest.start(self._rest_todo(), sources, limit, index_entries)
+        self.update_cards()
+
+    def _rest_result(self, m, got):
+        """A database of the rest: started (got None), or its recovery ended."""
+        if got is not None:
+            res, seconds, err = got
+            if err is None and res is not None:
+                fx = getattr(self.app, "_forensics", None)
+                sources = fx.recover_settings()[0] if fx is not None else []
+                m.db.keep_recovered(list(res), getattr(res, "complete", True),
+                                    getattr(res, "stats", {}) or {}, sources, seconds)
+                if fx is not None and m is getattr(self.app.case, "active", None):
+                    fx.adopt_kept()         # became the active one meanwhile
+            elif err is not None:
+                m.__dict__["_recover_error"] = str(err)
+        self._refresh_member(m)
+        self.update_cards()
+
+    def _rest_done(self, stopped):
+        self.update_cards()
 
     def start_dates(self):
         self.profiler.start(self.members())
@@ -426,10 +586,29 @@ class OverviewTab(ttk.Frame):
         if m.db.ok and getattr(m.db.session, "encrypted", ""):
             # nothing of it can be read: never '0 tables, 0 rows' as if it were empty
             tables, rows_text, dates = "encrypted", "encrypted", "encrypted"
-        return (m.name, group_key(m.path), m.path,
-                fmtb(m.size) if m.size is not None else "?",
-                tables, self._triggers(m)[0], rows_text, wal, hash_text, dates,
-                li or "", lo or "")
+        return (m.name, group_key(m.path), rows_text, tables, self._recovered_text(m), wal,
+                dates, self._triggers(m)[0], li or "", lo or "",
+                fmtb(m.size) if m.size is not None else "?", m.path, hash_text)
+
+    def _recovered_note(self, m):
+        db = m.db
+        return db.recovered_note() if db.ok and hasattr(db, "recovered_note") else None
+
+    def _recovered_text(self, m):
+        """The Recovered column: records recovered ('+ (stopped)' when the recovery did not
+        finish), 'recovering…', or 'not yet' (no recovery of this database ran)."""
+        note = self._recovered_note(m)
+        if note is None:
+            fx = getattr(self.app, "_forensics", None)
+            if fx is not None and m is getattr(self.app.case, "active", None) and \
+                    fx.recovering() or self.rest.current is m:
+                return "recovering…"
+            if m.__dict__.get("_recover_error"):
+                return "failed"
+            return "not yet" if m.db.ok and not getattr(m.db.session, "encrypted", "") \
+                else ""
+        n = format(note["records"], ",")
+        return n if note["complete"] else n + "+ (stopped)"
 
     def _triggers(self, m):
         """(column text, hover line) on what this database's triggers do; ('', '') for none.
@@ -445,7 +624,7 @@ class OverviewTab(ttk.Frame):
                 from engine.triggers import for_session, tally, tally_text
                 c = tally(for_session(session))
                 col = "" if not c["total"] else (
-                    "%d (%d delete rows)" % (c["total"], c["deletes"]) if c["deletes"]
+                    "%d · %d delete rows" % (c["total"], c["deletes"]) if c["deletes"]
                     else str(c["total"]))
                 got = (key, col, tally_text(c))
             except Exception:           # noqa: BLE001 - nothing said then
@@ -472,6 +651,9 @@ class OverviewTab(ttk.Frame):
             return (len(m.db.tables()) if m.db.ok else 0,)
         if k == "rows":
             return (member_rows(m)[0],)
+        if k == "recovered":
+            note = self._recovered_note(m)
+            return (note["records"] if note is not None else -1,)
         if k == "app":
             return (group_key(m.path).lower(), m.name.lower())
         if k == "path":
@@ -497,7 +679,7 @@ class OverviewTab(ttk.Frame):
             self.sort_desc = not self.sort_desc
         else:
             self.sort_col, self.sort_desc = key, key in ("size", "rows", "tables", "triggers",
-                                                         "links_in", "links_out")
+                                                         "links_in", "links_out", "recovered")
         self.fill()
 
     def shown_members(self):
@@ -531,9 +713,16 @@ class OverviewTab(ttk.Frame):
             self._rows[iid] = m
         total = sum((m.size or 0) for m in ms)
         tables = sum(len(m.db.tables()) for m in ms if m.db.ok)
-        self.subtitle.configure(text="%d databases · %s · %s tables%s" % (
-            len(ms), fmtb(total), format(tables, ","),
-            "" if len(shown) == len(ms) else " · %d shown" % len(shown)))
+        # one app or folder for all: said once above, not on every line
+        groups = sorted(set(group_key(m.path) for m in ms))
+        keys = [c[0] for c in COLUMNS]
+        if len(groups) == 1:
+            keys.remove("app")
+        if tuple(tree["displaycolumns"]) != tuple(keys):
+            tree.configure(displaycolumns=keys)
+        self.subtitle.configure(text="%d databases%s · %s · %s tables%s" % (
+            len(ms), " in %s" % groups[0] if len(groups) == 1 else "", fmtb(total),
+            format(tables, ","), "" if len(shown) == len(ms) else " · %d shown" % len(shown)))
         if self.search.get():
             self.search.set_count(len(shown), len(ms), "database", "databases")
         if not self.profiler.busy():
@@ -659,6 +848,7 @@ class OverviewTab(ttk.Frame):
                 text += " · %d same table%s across databases, listed apart" % (
                     len(same), "" if len(same) == 1 else "s")
             sub.configure(text=text)
+        self._deleted_card(ms)
         _c, value, sub = self.cards["warn"]
         warned = [(m, member_warnings(m)) for m in ms]
         warned = [(m, w) for m, w in warned if w]
@@ -667,8 +857,58 @@ class OverviewTab(ttk.Frame):
                       (" +%d more" % (len(warned) - 2) if len(warned) > 2 else "")
                       if warned else "none")
 
+    def _deleted_card(self, ms):
+        """How many records recovery found, in how many databases, and how many databases
+        have not been recovered yet (each is recovered when it is the active database)."""
+        _c, value, sub = self.cards["deleted"]
+        notes = [(m, self._recovered_note(m)) for m in ms]
+        done = [(m, n) for m, n in notes if n is not None]
+        readable = [m for m in ms if m.db.ok and not getattr(m.db.session, "encrypted", "")]
+        left = len(readable) - len(done)
+        fx = getattr(self.app, "_forensics", None)
+        running = fx is not None and fx.recovering()
+        rest = self.rest.busy()
+        todo = len(self._rest_todo())
+        if rest:
+            k, n = self.rest.progress
+            cur = self.rest.current
+            self.rest_btn.configure(text="Stop")
+        elif todo:
+            self.rest_btn.configure(text="Recover the other %d" % todo)
+        if (rest or todo) and not self.rest_btn.winfo_manager():
+            self.rest_btn.pack(anchor="w", pady=(XS, 0))
+        elif not (rest or todo) and self.rest_btn.winfo_manager():
+            self.rest_btn.pack_forget()
+        if done:
+            total = sum(n["records"] for _m, n in done)
+            stopped = any(not n["complete"] for _m, n in done)
+            value.configure(text=format(total, ",") + ("+" if stopped else ""))
+            where = "in %s" % done[0][0].name if len(done) == 1 else \
+                "in %d databases" % len(done)
+            bits = [where]
+            if stopped:
+                bits.append("a recovery stopped early")
+            if rest:
+                bits.append("recovering %d of %d%s" % (
+                    min(k + 1, n), n, ": %s" % cur.name if cur is not None else ""))
+            elif left > 0:
+                bits.append("%d not recovered yet" % left)
+            sub.configure(text=" · ".join(bits))
+        else:
+            value.configure(text="…" if running else "not yet")
+            sub.configure(text="recovering %s" % self.app.case.active.name if running else
+                          "Forensics recovers the active database's deleted rows")
+
     def _card_click(self, key):
-        if key == "links":
+        if key == "deleted":
+            fx = getattr(self.app, "_forensics", None)
+            if fx is not None:
+                self.app._nb.select(fx)
+                try:
+                    fx.nb.select(fx._carve_page)
+                except tk.TclError:
+                    pass
+        elif key == "links":
             tab = getattr(self.app, "_relations_tab", None)
             if tab is not None:
                 self.app._nb.select(tab)
@@ -717,7 +957,8 @@ class OverviewTab(ttk.Frame):
     # -- the facts of every database, copyable and exportable ---------------------------------
     FIELDS = ("database", "path", "app_folder", "size_bytes", "tables", "rows", "rows_exact",
               "wal", "sha256", "open_mode", "dates_found", "date_columns", "date_first",
-              "date_last", "links_in", "links_out", "triggers", "warnings")
+              "date_last", "links_in", "links_out", "triggers", "recovered_records",
+              "recovery_complete", "warnings")
 
     def facts(self, m):
         """One database's facts as a dict (the row's numbers whole, the hash whole)."""
@@ -729,6 +970,7 @@ class OverviewTab(ttk.Frame):
         wal = {"ram-overlay": "merged", "main-only": "not in SQL", "native": "read natively"}.get(
             mode, "no WAL" if not (m.db.ok and m.db.has_wal) else "present")
         encrypted = bool(m.db.ok and getattr(m.db.session, "encrypted", ""))
+        note = self._recovered_note(m)
         return {"database": m.name, "path": m.path, "app_folder": group_key(m.path),
                 "size_bytes": m.size,
                 "tables": "encrypted" if encrypted else (len(m.db.tables()) if m.db.ok else 0),
@@ -738,6 +980,9 @@ class OverviewTab(ttk.Frame):
                 "date_columns": n, "date_first": fmt_day(first), "date_last": fmt_day(last),
                 "links_in": li or 0, "links_out": lo or 0,
                 "triggers": self._triggers(m)[1],
+                "recovered_records": "" if note is None else note["records"],
+                "recovery_complete": "not recovered" if note is None else (
+                    "yes" if note["complete"] else "no: %s" % (note["stopped"] or "stopped")),
                 "warnings": "; ".join(b.text for b in member_warnings(m))}
 
     def facts_rows(self, members=None):
@@ -845,6 +1090,15 @@ class OverviewTab(ttk.Frame):
                 lines.append("… and %d more date columns" % (len(det.detected()) - 8))
             for n in det.notes[:3]:
                 lines.append(n)
+        note = self._recovered_note(m)
+        if note is not None:
+            lines.append("Recovered records: %s (%s high confidence)%s" % (
+                format(note["records"], ","), format(note["high"], ","),
+                "" if note["complete"] else " - the recovery stopped early (%s)"
+                % (note["stopped"] or "stopped")))
+        else:
+            lines.append("Recovered records: not yet (Forensics recovers a database's "
+                         "deleted rows when it is the active one)")
         trg = self._triggers(m)[1]
         if trg:
             lines.append(trg + " (the database does this by itself; each trigger, in words "

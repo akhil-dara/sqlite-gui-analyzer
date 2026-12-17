@@ -531,7 +531,9 @@ class WelcomeAndTagsAppTest(TempDirTest):
         self.settle(0.3)
         self.assertEqual(app.db.freelist_count(), 0)  # no freed pages: freeblocks only
         self.assertTrue(app._search_opts.shown(app._search_free_cb))
-        self.assertEqual(app._search_free_cb.cget("text"), "Recovered records")
+        # the box says what ticking it means: this database is not recovered yet
+        self.assertIn("Recovered records (not recovered yet: the search does it first",
+                      app._search_free_cb.cget("text"))
         hits = list(app.db.search_freelist("body text number 6", "Case-Insensitive"))
         self.assertTrue(hits, "the deleted row is found")
         self.assertTrue(all(h["source"] == "Freelist" for h in hits))

@@ -484,18 +484,93 @@ class DB(object):
         cached = getattr(self, "_recovered_cache", None)
         if cached is not None and cached[0] is self.session:
             return cached[1]
+        # search_recover_full (set by a search whose user chose 'Recover completely'): no
+        # time limit, and a recovery that stopped at a limit earlier is not reused
+        full = bool(getattr(self, "search_recover_full", False))
+        part = getattr(self, "_recovered_partial", None)
+        if part is not None and part[0] is self.session and not full:
+            # a recovery that stopped at a limit: what it found is kept for the session
+            # (another one would stop at the same place); the search says it is partial
+            self.recovered_stopped = part[2]
+            return part[1]
         from engine import limits
         res = self.session.forensics.carve(sources=list(self.MAIN_FILE_SOURCES),
                                            cancel=cancel, index_entries=False,
                                            progress=progress,
-                                           time_limit=limits.get("search_recover_seconds"))
+                                           time_limit=None if full else
+                                           limits.get("search_recover_seconds"))
         recs = list(res)
         # how far it got: a Search says when the recovery stopped at the limit
         self.recovered_stopped = (res.stats or {}).get("stopped") if not getattr(
             res, "complete", True) else None
         if getattr(res, "complete", True):
             self._recovered_cache = (self.session, recs)
+        elif self.recovered_stopped and self.recovered_stopped != "cancelled":
+            self._recovered_partial = (self.session, recs, self.recovered_stopped, "search")
         return recs
+
+    def recovered_coverage(self):
+        """What a Search with 'Recovered records' covers of this database now: (records,
+        why it is partial or None, 'search' | 'forensics' | None - whose recovery stopped),
+        or None when nothing was recovered yet."""
+        cached = getattr(self, "_recovered_cache", None)
+        if cached is not None and cached[0] is self.session:
+            return len(cached[1]), None, None
+        part = getattr(self, "_recovered_partial", None)
+        if part is not None and part[0] is self.session:
+            return len(part[1]), part[2], part[3]
+        return None
+
+    def note_recovered(self, records, complete=True, stopped=None):
+        """What a recovery of every table found (Forensics): kept for this session, for the
+        Overview and the navigator - records, high, complete, why it stopped, per table."""
+        if self.session is None:
+            return
+        by = {}
+        for r in records:
+            if getattr(r, "index", None) is None:
+                by[r.table or "(unknown)"] = by.get(r.table or "(unknown)", 0) + 1
+        self._recovered_note = (self.session, {
+            "records": len(records), "complete": bool(complete), "stopped": stopped,
+            "high": sum(1 for r in records if r.confidence == "high"), "by_table": by})
+
+    def keep_recovered(self, records, complete=True, stats=None, sources=(), seconds=0.0):
+        """A recovery of every table (Forensics, or the Overview for the rest of a case): kept
+        whole for this session - Forensics shows it again at once when this database is the
+        active one, not recovering it again - noted (recovered_note), and given to Search
+        when complete."""
+        if self.session is None:
+            return
+        stats = dict(stats or {})
+        self._recovered_full = (self.session, {
+            "records": list(records), "complete": bool(complete), "stats": stats,
+            "sources": list(sources or ()), "seconds": float(seconds or 0.0)})
+        self.note_recovered(records, complete, stats.get("stopped"))
+        if complete:
+            self.set_recovered(records, sources)
+        elif stats.get("stopped") and stats.get("stopped") != "cancelled" and \
+                set(self.MAIN_FILE_SOURCES) <= set(sources or ()):
+            # stopped at its limit: Search uses what it found (and says it is partial)
+            # instead of recovering to its own limit again
+            keep = [r for r in records if r.prov.source in self.MAIN_FILE_SOURCES and
+                    getattr(r, "index", None) is None]
+            self._recovered_partial = (self.session, keep, stats.get("stopped"), "forensics")
+
+    def recovered_full(self):
+        """The last recovery of every table kept by keep_recovered (records, complete, stats,
+        sources, seconds), or None."""
+        got = getattr(self, "_recovered_full", None)
+        if got is not None and got[0] is self.session:
+            return got[1]
+        return None
+
+    def recovered_note(self):
+        """The note of the last recovery of every table of this database (note_recovered),
+        or None when none ran in this session."""
+        got = getattr(self, "_recovered_note", None)
+        if got is not None and got[0] is self.session:
+            return got[1]
+        return None
 
     def set_recovered(self, records, sources):
         """Forensics recovered every table from `sources`: its main-file records serve Search

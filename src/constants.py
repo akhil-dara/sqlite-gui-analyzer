@@ -4,7 +4,7 @@ from collections import OrderedDict
 
 # The one version source: the window title, About/Help, the schema report, the PyInstaller
 # builds, the installer and pyproject.toml all read it (see tools/release.py).
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 # Windows taskbar icon fix — show app icon instead of Python icon
 try:
