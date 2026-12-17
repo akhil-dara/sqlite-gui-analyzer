@@ -929,18 +929,48 @@ def place_over(win, parent, third=True):
         pass
 
 
+def when_shown(widget, callback):
+    """Call callback() (at idle) each time widget comes on screen because it, or a container
+    it is in, was mapped: its tab was chosen, its window opened. (A widget inside a hidden
+    tab is itself 'mapped' all along and gets no event of its own when the tab is chosen;
+    paint events do not come for a window off the monitor.)"""
+    def shown(_e=None):
+        try:
+            widget.after_idle(callback)
+        except tk.TclError:             # the widget is gone
+            pass
+    w = widget
+    while w is not None:
+        try:
+            w.bind("<Map>", shown, add="+")
+        except tk.TclError:
+            break
+        if isinstance(w, (tk.Tk, tk.Toplevel)):
+            break
+        w = getattr(w, "master", None)
+
+
 def wrap_to_width(label, pad=8):
     """Let a label (packed or placed to fill its width) wrap its text at that width, so a long
-    status line takes more lines instead of being cut."""
-    def fit(e):
-        w = max(80, e.width - pad)
+    status line takes more lines instead of being cut.
+
+    Only while the label is on screen. A tab that is not shown is sized by what its contents
+    ask for, and a label wrapped to the width it was given asks for a width that follows
+    from that wrap: the two feed each other, and a panel of such labels flipped between a
+    wide and a narrow layout, re-laying everything beside it at each flip (without end on a
+    small screen). Hidden, the label is left as it is; it is wrapped when it is shown."""
+    def fit(e=None):
         try:
+            if not label.winfo_viewable():
+                return
+            w = max(80, label.winfo_width() - pad)
             now = int(float(str(label.cget("wraplength") or 0)))
         except (tk.TclError, ValueError):
-            now = 0
+            return
         if now != w:
             label.configure(wraplength=w)
     label.bind("<Configure>", fit, add="+")
+    when_shown(label, fit)                      # its tab chosen, its window opened
     return label
 
 

@@ -33,7 +33,7 @@ from recordui import (BytesWindow, RecordWindow, STATE_STYLE, record_state,  # n
                       where_text)
 from utils import fmtb, vb, write_allowed
 from widgets import (FlowFrame, SearchBox, ToolTip, TreeFilter, TreeviewTooltip, fit_geometry,
-                     menu_button, wrap_to_width)
+                     menu_button, when_shown, wrap_to_width)
 
 SOURCE_LABELS = (("freeblock", "Freeblocks"), ("unallocated", "Unallocated space"),
                  ("freelist", "Freed pages"), ("orphan", "Unreferenced pages"),
@@ -587,6 +587,7 @@ class ForensicsTab(ttk.Frame):
         self._carve_left = left
         self._carve_dragged = False     # a sash moved by hand: kept as it is
         pane.bind("<Configure>", self._size_carve_panes, add="+")
+        when_shown(pane, self._size_carve_panes)                    # its tab was chosen
         pane.bind("<ButtonRelease-1>", lambda e: setattr(self, "_carve_dragged", True),
                   add="+")
         self.carve_filter = self.carve_search.var
@@ -599,6 +600,11 @@ class ForensicsTab(ttk.Frame):
         is laid out again - re-setting the sashes then would never end."""
         pane = self._carve_pane
         if self._carve_dragged:
+            return
+        try:
+            if not pane.winfo_viewable():
+                return                  # its tab is not shown: that width is what the panes
+        except tk.TclError:             # ask for, not the room there is - sized when shown
             return
         w = pane.winfo_width()
         if w < 600:

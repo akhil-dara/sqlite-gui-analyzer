@@ -16,6 +16,12 @@ table has now, and the busiest tabs fitted to a 1366 × 768 screen.
 - **Browse › Export ▾ › Tables (CSV)… wrote nothing.** The export failed at its first table
   and its end was never said, so it looked stuck; it now writes every ticked table with its
   manifest and ends with one message listing the files and rows.
+- **The window could stop answering after a recovery on a small screen.** While another tab
+  was shown, the record panel of Forensics re-wrapped its text again and again (a tab that
+  is not shown is sized by what its contents ask for, and wrapped text asks for a width that
+  follows from the wrap), redrawing the recovered records at each step; on a 1024-pixel-wide
+  screen it never settled. Text is now wrapped, and the panes placed, only while they are on
+  screen.
 - **'Older version' for a row whose values are all live.** In a table too large to keep its
   rows in memory (over `live_hash_rows`, e.g. a message table of millions), a row saved again
   with the same values under a new row id was called an older version 'with other values'.
