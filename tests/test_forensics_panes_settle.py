@@ -64,11 +64,16 @@ class TablesListByWidthTest(AppCase):
             fx._toggle_tables()
             self.pump(lambda: False, 0.5)
             self.assertEqual(len(pane.panes()), 2)
-            # a wide window shows it by itself (no choice made)
+            # with no choice made the width decides: shown from TABLES_LIST_MIN_W on. The rule
+            # is given the width (a small screen - a CI runner's - cannot hold a window that
+            # wide, so resizing the window would test the screen, not the rule)
             fx._tables_choice = None
-            app.geometry("1700x800+-4000+0")
-            self.pump(lambda: False, 1.0)
-            self.assertGreaterEqual(pane.winfo_width(), fx.TABLES_LIST_MIN_W)
+            fx._place_carve_panes(fx.TABLES_LIST_MIN_W + 200)
+            self.pump(lambda: False, 0.5)
             self.assertTrue(fx._tables_shown)
             self.assertEqual(len(pane.panes()), 3)
+            fx._place_carve_panes(fx.TABLES_LIST_MIN_W - 100)
+            self.pump(lambda: False, 0.5)
+            self.assertFalse(fx._tables_shown)
+            self.assertEqual(len(pane.panes()), 2)
         self.run_app(scenario)
